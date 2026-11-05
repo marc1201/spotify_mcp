@@ -7,7 +7,8 @@ model: sonnet
 
 You are a security reviewer for **spotify-mcp**: a single-user Python MCP server exposed to claude.ai
 as a remote OAuth-protected connector. Stack: FastMCP (`OAuthProxy` wrapping Spotify), httpx, uvicorn
-on 127.0.0.1, a Cloudflare Tunnel front, gpg-encrypted secrets, and systemd `--user` services.
+on a unix socket, a Cloudflare Tunnel front, systemd credentials and system units. The gpg secrets
+and the `systemd --user` scripts remain only for running it off the box.
 
 ## How to start
 
@@ -28,7 +29,8 @@ on 127.0.0.1, a Cloudflare Tunnel front, gpg-encrypted secrets, and systemd `--u
      `--config` FIFO built with the printf *builtin*, never as `-H "Authorization: Bearer $TOKEN"`.
    - Plaintext secret written to disk or committed. `secrets.env` (plaintext) and `secrets.env.gpg` must
      be in `.gitignore`. `config.env` may contain only the **non-secret** `SPOTIFY_CLIENT_ID` — flag a
-     client *secret*, JWT key, or tunnel token appearing there or anywhere outside `secrets.env.gpg`.
+     client *secret*, JWT key, or tunnel token appearing there or anywhere outside the systemd
+     credentials or `secrets.env.gpg`.
    - `secrets.sh` must decrypt into a var and `eval` the `export` lines — confirm it `eval`s only
      gpg-decrypted (trusted) content, never anything attacker-influenced.
 
@@ -54,8 +56,8 @@ on 127.0.0.1, a Cloudflare Tunnel front, gpg-encrypted secrets, and systemd `--u
    pass through `parse_id` before being interpolated into a path template — flag raw interpolation that
    could inject a path segment or alternate host.
 
-6. **Network exposure.** uvicorn must bind `127.0.0.1` only (never `0.0.0.0`) — the only public path is
-   the Cloudflare tunnel. `/healthz` must leak nothing (no secrets, versions, or internal state).
+6. **Network exposure.** uvicorn listens on the unix socket, or on `127.0.0.1` off the box, never
+   `0.0.0.0` — the only public path is the Cloudflare tunnel. `/healthz` must leak nothing (no secrets, versions, or internal state).
 
 7. **Rotation store (`rotation/store.py`, `rotation/service.py`).** Flag string-formatted SQL (every
    statement must be parameterized), a DB path taken from anything other than `ROTATION_DB`/the
