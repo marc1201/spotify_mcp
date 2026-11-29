@@ -138,7 +138,7 @@ class FakeClient:
             "id": playlist_id,
             "name": p["name"],
             "owner_id": p["owner_id"],
-            "public": p["public"],
+            "public": p.get("public"),
         }
 
     async def unfollow_playlist(self, playlist_id):
@@ -884,3 +884,41 @@ def test_weekend_skips_a_movement_and_keeps_the_length(svc):
     clock.day = dt.date(2026, 10, 26)
     mon = run(service.generate("candlelight", dry_run=True))
     assert [t["uri"] for t in mon["tracks"] if t["bucket"] == "debut"] == ["spotify:track:t960"]
+
+
+def test_songs_removed_in_the_app_are_quarantined_before_the_next_pick(svc):
+    service, client, clock = svc
+    client.playlists["quar"] = {
+        "name": "4 Collection - Quarantine",
+        "owner_id": ME,
+        "items": [],
+        "public": False,
+    }
+    with pytest.raises(ToolError, match="you own"):
+        run(service.config("candlelight", quarantine_playlist_id="followed"))
+    run(service.config("candlelight", quarantine_playlist_id="spotify:playlist:quar"))
+    d1 = run(service.generate("candlelight"))
+    gone = [t["uri"] for t in d1["tracks"][:2]]
+    listed = client.playlists[d1["playlist_id"]]
+    listed["items"] = [t for t in listed["items"] if t["uri"] not in gone]  # removed in the app
+
+    clock.advance()
+    dry = run(service.generate("candlelight", dry_run=True))
+    assert {h["uri"] for h in dry["held_back"] if h["reason"].endswith("quarantined")} == set(gone)
+    assert run(service.status("candlelight"))["pool"]["inactive"] == 0  # a dry run changes nothing
+    real = run(service.generate("candlelight"))
+    assert [q["uri"] for q in real["quarantined"]["tracks"]] == gone
+    assert real["quarantined"]["errors"] == [] and not set(gone) & {
+        t["uri"] for t in real["tracks"]
+    }
+    assert [t["uri"] for t in client.playlists["quar"]["items"]] == gone
+    assert run(service.status("candlelight"))["pool"]["inactive"] == 2
+
+    run(service.pool_set_active("candlelight", gone[0], True))  # Marc wants it back
+    clock.advance()
+    nxt = run(service.generate("candlelight", dry_run=True))
+    assert not [h for h in nxt["held_back"] if h["reason"].endswith("quarantined")]
+
+    listed["items"].append({"name": "Unavailable", "id": None, "uri": None, "artists": []})
+    nxt = run(service.generate("candlelight", dry_run=True))
+    assert any("unavailable items" in n for n in nxt["quarantine_notes"])

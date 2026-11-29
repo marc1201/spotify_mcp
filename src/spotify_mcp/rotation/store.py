@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS pool_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     rotation_id TEXT NOT NULL,
     track_id TEXT NOT NULL,
-    event TEXT NOT NULL,                 -- added, deactivated, reactivated
+    event TEXT NOT NULL,                 -- added, deactivated, reactivated, updated, quarantined
     at TEXT NOT NULL,
     actor TEXT NOT NULL,
     reason TEXT
@@ -425,6 +425,25 @@ class Store:
             (rotation_id, keep_from, rotation_id),
         ).fetchall()
         return [self._run_row(r) for r in rows]
+
+    def live_runs(self, rotation_id: str) -> list[Row]:
+        """This rotation's runs whose playlist is still on Spotify, oldest first."""
+        rows = self._db.execute(
+            "SELECT * FROM daily_runs WHERE rotation_id=? AND playlist_removed_at IS NULL "
+            "ORDER BY run_date",
+            (rotation_id,),
+        ).fetchall()
+        return [self._run_row(r) for r in rows]
+
+    def reactivated_since(self, rotation_id: str, track_id: str, since: str) -> bool:
+        """Whether the track was switched back on at or after `since` (a UTC ISO timestamp, whole
+        seconds: the same second counts as after)."""
+        r = self._db.execute(
+            "SELECT 1 FROM pool_events WHERE rotation_id=? AND track_id=? "
+            "AND event='reactivated' AND at>=? LIMIT 1",
+            (rotation_id, track_id, since),
+        ).fetchone()
+        return r is not None
 
     def live_list_tracks(self, other_than: str) -> list[Row]:
         """Every track on a dated list of another rotation whose playlist is still on Spotify."""

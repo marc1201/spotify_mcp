@@ -335,6 +335,83 @@ class RotationService:
                 return out
             offset += PAGE
 
+    async def _owned_playlist_id(self, value: Any, what: str) -> str | None:
+        """A playlist id for the config: '' clears it; anything else must be a playlist you own."""
+        if not str(value).strip():
+            return None
+        pid = parse_id(str(value))
+        pl = await self._client.get_playlist(pid)
+        if not pl or pl.get("owner_id") != (await self._client.me())["id"]:
+            raise ToolError(f"{what} must be a playlist you own")
+        return pid
+
+    async def _removed_by_user(
+        self, rotation: str, active: dict[str, Json]
+    ) -> tuple[list[Json], list[str]]:
+        """Active pool tracks missing from a dated list of this rotation still on Spotify: removed
+        in the app. A list holding unavailable items (no id) is skipped rather than guessed at, and
+        a track switched back on after a list was made is never taken out again for that list."""
+        found: dict[str, Json] = {}
+        notes: list[str] = []
+        for run in self._store.live_runs(rotation):
+            try:
+                items = await self._all_playlist_items(run["playlist_id"])
+            except ToolError as exc:
+                notes.append(f"{run['playlist_name']}: not read ({exc})")
+                continue
+            ids = [(i.get("item") or {}).get("id") for i in items]
+            if None in ids:
+                notes.append(f"{run['playlist_name']}: holds unavailable items, not checked")
+                continue
+            present = set(ids)
+            for t in self._store.run_tracks(rotation, run["run_date"]):
+                tid = t["track_id"]
+                if tid in present or tid not in active or tid in found:
+                    continue
+                if self._store.reactivated_since(rotation, tid, run["created_at"]):
+                    continue
+                found[tid] = {"run_date": run["run_date"], "playlist_name": run["playlist_name"]}
+        return [{"track_id": k, **v} for k, v in found.items()], notes
+
+    async def _quarantine(
+        self, rotation: str, cfg: Json, removed: list[Json], by_id: dict[str, Json]
+    ) -> Json:
+        """Switch removed tracks off in the pool and add them to the quarantine playlist. The store
+        comes first; a Spotify failure is reported, never undoes it, and never fails the run."""
+        done: list[Json] = []
+        for q in removed:
+            row = by_id[q["track_id"]]
+            self._store.set_active(rotation, q["track_id"], False)
+            self._store.add_event(
+                rotation,
+                q["track_id"],
+                "quarantined",
+                "rotation",
+                f"removed from {q['playlist_name']}"[:NOTE_MAX],
+            )
+            done.append(
+                {
+                    "uri": row["uri"],
+                    "title": row["title"],
+                    "artist": row["primary_artist"],
+                    "from": q["playlist_name"],
+                }
+            )
+            log.info(
+                "rotation %s: quarantined %s - %s", rotation, row["primary_artist"], row["title"]
+            )
+        errors: list[str] = []
+        qpid = cfg["quarantine_playlist_id"]
+        try:
+            items = await self._all_playlist_items(qpid)
+            have = {(i.get("item") or {}).get("id") for i in items}
+            add = [by_id[q["track_id"]]["uri"] for q in removed if q["track_id"] not in have]
+            if add:
+                await self._client.add_playlist_items(qpid, add)
+        except ToolError as exc:
+            errors.append(f"quarantine playlist: {exc}")
+        return {"tracks": done, "errors": errors}
+
     async def _unfollow_quietly(self, playlist_id: str, why: str) -> str | None:
         """Best-effort unfollow: returns the error text instead of raising, so a stale or missing
         playlist never fails the day's run."""
@@ -700,6 +777,13 @@ class RotationService:
             for r in pool
             if r["source"] == "new" and r["added_on"] == d and not r["debut_on"]
         }
+        removed: list[Json] = []
+        if cfg["quarantine_playlist_id"]:
+            removed, quarantine_notes = await self._removed_by_user(rotation, by_id)
+            for q in removed:
+                held[q["track_id"]] = f"removed from {q['playlist_name']}: quarantined"
+        else:
+            quarantine_notes = []
         if len(exclude or []) > TRACK_COUNT_MAX:
             raise ToolError(f"at most {TRACK_COUNT_MAX} tracks to exclude")
         exclude_unknown = []
@@ -809,8 +893,12 @@ class RotationService:
         }
         if exclude_unknown:
             result["exclude_not_in_pool"] = exclude_unknown
+        if quarantine_notes:
+            result["quarantine_notes"] = quarantine_notes
         if dry_run:
             return result
+        if removed:  # the removals stand whatever happens to today's list
+            result["quarantined"] = await self._quarantine(rotation, cfg, removed, by_id)
 
         # Spotify first. The store is written only once the playlist exists, in one transaction
         # that also drops the replaced records of a forced run, so history is never lost half-way.
@@ -1191,6 +1279,10 @@ class RotationService:
             ):
                 if key in changes and changes[key] > cap:
                     raise ToolError(f"{key} must be at most {cap}")
+            if "quarantine_playlist_id" in changes:
+                changes["quarantine_playlist_id"] = await self._owned_playlist_id(
+                    changes["quarantine_playlist_id"], "quarantine_playlist_id"
+                )
             if "exclusive" in changes and not isinstance(changes["exclusive"], bool):
                 raise ToolError("exclusive must be true or false")
             if "lookahead_margin" in changes and changes["lookahead_margin"] < 0:

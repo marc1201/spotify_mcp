@@ -35,6 +35,10 @@ BASE: dict[str, Any] = {
     # Movements left out on Saturdays and Sundays (in the rotation's time zone); the list keeps
     # track_count over the movements left, which must share it evenly: [4] of 4 x 6 -> 3 x 8.
     "weekend_skip_movements": [],
+    # A song removed in the app from one of the rotation's dated lists still on Spotify leaves the
+    # pool (switched off, history kept) and is added to this playlist, before the next pick. None
+    # turns the check off.
+    "quarantine_playlist_id": None,
 }
 
 CANDLELIGHT_TASTE_BRIEF = """\
@@ -85,4 +89,5 @@ EDITABLE: tuple[str, ...] = (
     "period_days",
     "exclusive",
     "weekend_skip_movements",
+    "quarantine_playlist_id",
 )
