@@ -39,6 +39,10 @@ BASE: dict[str, Any] = {
     # pool (switched off, history kept) and is added to this playlist, before the next pick. None
     # turns the check off.
     "quarantine_playlist_id": None,
+    "new_songs_per_run": 1,  # how many new songs a due day takes (rotation_status: new_songs_due)
+    # A playlist kept in step with the active pool: a song added or switched on is added to it,
+    # one switched off or quarantined is removed. None: no pool playlist.
+    "pool_playlist_id": None,
 }
 
 CANDLELIGHT_TASTE_BRIEF = """\
@@ -90,4 +94,6 @@ EDITABLE: tuple[str, ...] = (
     "exclusive",
     "weekend_skip_movements",
     "quarantine_playlist_id",
+    "new_songs_per_run",
+    "pool_playlist_id",
 )

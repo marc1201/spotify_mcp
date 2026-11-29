@@ -17,7 +17,7 @@ import re
 import sqlite3
 import unicodedata
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -49,6 +49,7 @@ PERIOD_DAYS_MAX = 31
 RETENTION_DAYS_MAX = 366
 NEW_SONG_EVERY_DAYS_MAX = 366
 POOL_FLOOR_MAX = 5000
+NEW_SONGS_MAX = 10
 ROTATION_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 DATE_TOKENS = re.compile(
     r"\{(date|dd|mm|yy|yyyy)(?::([^{}]+))?\}"
@@ -410,6 +411,9 @@ class RotationService:
                 await self._client.add_playlist_items(qpid, add)
         except ToolError as exc:
             errors.append(f"quarantine playlist: {exc}")
+        err = await self._sync_pool_playlist(cfg, remove=[d["uri"] for d in done])
+        if err:
+            errors.append(err)
         return {"tracks": done, "errors": errors}
 
     async def _unfollow_quietly(self, playlist_id: str, why: str) -> str | None:
@@ -502,23 +506,45 @@ class RotationService:
         }
 
     @staticmethod
-    def _new_song_due(
-        cfg: Json, day: dt.date, active: int, last_new: str | None
-    ) -> tuple[bool, str]:
+    def _new_songs_due(
+        cfg: Json, day: dt.date, active: int, last_new: str | None, added_today: int
+    ) -> tuple[int, str]:
+        """How many new songs are still due today (new_songs_per_run on a due day), and why."""
+        per_run = cfg["new_songs_per_run"]
+        if added_today >= per_run:
+            return 0, f"{added_today} new song(s) already added today"
+        if added_today:
+            return per_run - added_today, f"{added_today} of {per_run} new songs added today"
         last = dt.date.fromisoformat(last_new) if last_new else None
-        if last == day:
-            return False, "a new song was already added today"
         if active < cfg["pool_floor"]:
-            return True, f"active pool {active} is below the floor of {cfg['pool_floor']}"
+            return per_run, f"active pool {active} is below the floor of {cfg['pool_floor']}"
         if day <= dt.date.fromisoformat(cfg["new_song_daily_until"]):
-            return True, f"one new song every day until {cfg['new_song_daily_until']}"
+            return per_run, f"new songs every day until {cfg['new_song_daily_until']}"
         every = cfg["new_song_then_every_days"]
         since = (day - last).days if last else None
         if since is None:
-            return True, "no new song yet"
+            return per_run, "no new song yet"
         if since >= every - 1:  # the window is `every` days including the day it was added
-            return True, f"{since} days since the last new song; one is due every {every} days"
-        return False, f"next new song due in {every - 1 - since} days"
+            return per_run, f"{since} days since the last new song; they are due every {every} days"
+        return 0, f"next new songs due in {every - 1 - since} days"
+
+    async def _sync_pool_playlist(
+        self, cfg: Json, add: Sequence[str] = (), remove: Sequence[str] = ()
+    ) -> str | None:
+        """Keep the pool playlist in step with the active pool: remove first, then add, so a uri
+        is never listed twice. Best effort: the error text, or None (also when none is set)."""
+        pid = cfg.get("pool_playlist_id")
+        if not pid or not (add or remove):
+            return None
+        try:
+            gone = [*remove, *add]  # adding re-adds once, wherever it was
+            await self._client.remove_playlist_items(pid, gone)
+            if add:
+                await self._client.add_playlist_items(pid, list(add))
+        except ToolError as exc:
+            log.warning("rotation: pool playlist %s not updated: %s", pid, exc)
+            return f"pool playlist: {exc}"
+        return None
 
     def _description(self, report: Json, new_today: list[Json]) -> str:
         r2, r3, r4 = report["R2_gap_3_4"], report["R3_gap_3_5"], report["R4_rested"]
@@ -582,7 +608,9 @@ class RotationService:
         counts = [r["play_count"] for r in active]
         last_run = self._store.last_run(rotation)
         last_new = self._store.last_new_song_date(rotation)
-        due, why = self._new_song_due(cfg, day, len(active), last_new)
+        due, why = self._new_songs_due(
+            cfg, day, len(active), last_new, self._store.new_songs_on(rotation, day.isoformat())
+        )
         per_artist = Counter(r["primary_artist"] for r in active)
         cap = cfg["max_pool_tracks_per_artist"]
         return {
@@ -592,7 +620,8 @@ class RotationService:
             "pool_floor": cfg["pool_floor"],
             "last_run_date": last_run["run_date"] if last_run else None,
             "run_exists_today": self._store.run(rotation, day.isoformat()) is not None,
-            "new_song_due": due,
+            "new_song_due": due > 0,
+            "new_songs_due": due,
             "new_song_reason": why,
             "days_since_last_new": (day - dt.date.fromisoformat(last_new)).days
             if last_new
@@ -695,7 +724,11 @@ class RotationService:
             self._store.add_pool_track(rotation, row)
             self._store.add_event(rotation, track["id"], "added", actor, note)
             log.info("rotation %s: added %s - %s (%s)", rotation, artists[0], track["name"], actor)
-            return {**row, "play_count": row["count_offset"], "last_played": None}
+            out = {**row, "play_count": row["count_offset"], "last_played": None}
+            if cfg["pool_playlist_id"]:
+                err = await self._sync_pool_playlist(cfg, add=[track["uri"]])
+                out["pool_playlist"] = err or "added"
+            return out
 
     @_boundary
     async def generate(
@@ -990,7 +1023,7 @@ class RotationService:
         self, rotation: str, uri: str, active: bool, reason: str = "", actor: str = "chat"
     ) -> Json:
         async with self._lock(rotation):
-            self._cfg(rotation)
+            cfg = self._cfg(rotation)
             actor = self._actor(actor)
             reason = self._text(reason, "reason", NOTE_MAX)
             tid = parse_id(uri)
@@ -1002,6 +1035,9 @@ class RotationService:
             self._store.set_active(rotation, tid, active)
             event = "reactivated" if active else "deactivated"
             self._store.add_event(rotation, tid, event, actor, reason or None)
+            sync = await self._sync_pool_playlist(
+                cfg, add=[row["uri"]] if active else [], remove=[] if active else [row["uri"]]
+            )
             log.info(
                 "rotation %s: %s %s - %s (%s)",
                 rotation,
@@ -1010,7 +1046,10 @@ class RotationService:
                 row["title"],
                 actor,
             )
-            return {**self._store.pool_track(rotation, tid), "changed": True}
+            out = {**self._store.pool_track(rotation, tid), "changed": True}
+            if cfg["pool_playlist_id"]:
+                out["pool_playlist"] = sync or ("added" if active else "removed")
+            return out
 
     @_boundary
     async def pool_list(
@@ -1279,6 +1318,15 @@ class RotationService:
             ):
                 if key in changes and changes[key] > cap:
                     raise ToolError(f"{key} must be at most {cap}")
+            if "pool_playlist_id" in changes:
+                changes["pool_playlist_id"] = await self._owned_playlist_id(
+                    changes["pool_playlist_id"], "pool_playlist_id"
+                )
+            nsr = changes.get("new_songs_per_run")
+            if nsr is not None and (
+                isinstance(nsr, bool) or not isinstance(nsr, int) or not 1 <= nsr <= NEW_SONGS_MAX
+            ):
+                raise ToolError(f"new_songs_per_run must be 1-{NEW_SONGS_MAX}")
             if "quarantine_playlist_id" in changes:
                 changes["quarantine_playlist_id"] = await self._owned_playlist_id(
                     changes["quarantine_playlist_id"], "quarantine_playlist_id"

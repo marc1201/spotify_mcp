@@ -13,7 +13,8 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool
     async def rotation_status(rotation: str = "candlelight", date: str | None = None) -> dict:
         """Where the rotation stands: active/inactive pool size, last run date, run_exists_today,
-        whether a new song is due (new_song_due, new_song_reason, days_since_last_new), play-count
+        how many new songs are still due today (new_songs_due, with new_song_due true when it is
+        above 0, new_song_reason, days_since_last_new), play-count
         min/max/spread, tracks per artist and artists_at_cap (skip those when picking a new song),
         the last run's relaxations, and the taste_brief to pick new songs by."""
         return await get_service().status(rotation, date)
@@ -77,7 +78,8 @@ def register(mcp: FastMCP) -> None:
     async def rotation_pool_set_active(
         uri: str, active: bool, rotation: str = "candlelight", reason: str = "", actor: str = "chat"
     ) -> dict:
-        """Veto a pool track (active=false) or restore it (active=true). Its history is kept."""
+        """Veto a pool track (active=false) or restore it (active=true). Its history is kept, and
+        the rotation's pool playlist, if set, follows."""
         return await get_service().pool_set_active(
             rotation, uri, active, reason=reason, actor=actor
         )
@@ -152,6 +154,8 @@ def register(mcp: FastMCP) -> None:
         exclusive: bool | None = None,
         weekend_skip_movements: list[int] | None = None,
         quarantine_playlist_id: str | None = None,
+        new_songs_per_run: int | None = None,
+        pool_playlist_id: str | None = None,
     ) -> dict:
         """Read the rotation's config, or change the given fields (the rest stay).
         Shape: track_count (max 100), movements and per_movement (movements x per_movement =
@@ -170,6 +174,9 @@ def register(mcp: FastMCP) -> None:
         quarantine_playlist_id (one of your playlists; "" turns it off): before each pick, a song
         you removed in the app from one of this rotation's dated lists still on Spotify is
         switched off in the pool and added to that playlist (a dry run only reports it).
+        new_songs_per_run: how many new songs a due day takes (1-10). pool_playlist_id (one of
+        your playlists; "" turns it off): kept in step with the active pool, songs added or
+        switched on are added, songs switched off or quarantined are removed.
         Changes apply from the next run."""
         return await get_service().config(
             rotation,
@@ -190,4 +197,6 @@ def register(mcp: FastMCP) -> None:
             exclusive=exclusive,
             weekend_skip_movements=weekend_skip_movements,
             quarantine_playlist_id=quarantine_playlist_id,
+            new_songs_per_run=new_songs_per_run,
+            pool_playlist_id=pool_playlist_id,
         )

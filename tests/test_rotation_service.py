@@ -113,6 +113,12 @@ class FakeClient:
         self.playlists[playlist_id]["items"].extend(self.catalog[u.split(":")[-1]] for u in uris)
         return {"ok": True, "snapshot_id": "s"}
 
+    async def remove_playlist_items(self, playlist_id, uris):
+        self.calls.append(("remove_playlist_items", playlist_id, list(uris)))
+        p = self.playlists[playlist_id]
+        p["items"] = [t for t in p["items"] if t["uri"] not in set(uris)]
+        return {"ok": True, "snapshot_id": "s"}
+
     async def replace_playlist_items(self, playlist_id, uris):
         self.calls.append(("replace_playlist_items", playlist_id, list(uris)))
         if self.fail_next_replace:
@@ -455,7 +461,7 @@ def test_pool_add_validates_and_starts_at_lowest_count(svc):
     )
     st = run(service.status("candlelight"))
     assert st["new_song_due"] is False and st["new_song_reason"].startswith(
-        "a new song was already added"
+        "2 new song(s) already added"
     )
     assert st["days_since_last_new"] == 0
     clock.advance()
@@ -487,17 +493,21 @@ def test_debut_plays_today_and_deactivated_never_plays(svc):
 def test_new_song_schedule(svc):
     service, _, _ = svc
     cfg = run(service.config("candlelight"))["config"]
-    due = RotationService._new_song_due
+    due = RotationService._new_songs_due
     d = dt.date
-    assert due(cfg, d(2026, 12, 31), 150, None) == (True, "one new song every day until 2026-12-31")
-    assert due(cfg, d(2026, 12, 31), 150, "2026-12-31")[0] is False
-    assert due(cfg, d(2027, 1, 5), 150, "2027-01-01")[0] is False  # 4 days: not yet
-    assert due(cfg, d(2027, 1, 7), 150, "2027-01-01")[0] is True  # 6 days: due
-    assert due(cfg, d(2027, 1, 5), 140, "2027-01-01") == (
-        True,
+    assert due(cfg, d(2026, 12, 31), 150, None, 0) == (1, "new songs every day until 2026-12-31")
+    assert due(cfg, d(2026, 12, 31), 150, "2026-12-31", 1)[0] == 0
+    assert due(cfg, d(2027, 1, 5), 150, "2027-01-01", 0)[0] == 0  # 4 days: not yet
+    assert due(cfg, d(2027, 1, 7), 150, "2027-01-01", 0)[0] == 1  # 6 days: due
+    assert due(cfg, d(2027, 1, 5), 140, "2027-01-01", 0) == (
+        1,
         "active pool 140 is below the floor of 144",
     )
-    assert due(cfg, d(2027, 1, 5), 150, None) == (True, "no new song yet")
+    assert due(cfg, d(2027, 1, 5), 150, None, 0) == (1, "no new song yet")
+    two = {**cfg, "new_songs_per_run": 2}
+    assert due(two, d(2026, 12, 31), 150, None, 0)[0] == 2
+    assert due(two, d(2026, 12, 31), 150, "2026-12-31", 1) == (1, "1 of 2 new songs added today")
+    assert due(two, d(2026, 12, 31), 150, "2026-12-31", 2)[0] == 0
 
 
 def test_config_updates_and_validation(svc):
@@ -922,3 +932,30 @@ def test_songs_removed_in_the_app_are_quarantined_before_the_next_pick(svc):
     listed["items"].append({"name": "Unavailable", "id": None, "uri": None, "artists": []})
     nxt = run(service.generate("candlelight", dry_run=True))
     assert any("unavailable items" in n for n in nxt["quarantine_notes"])
+
+
+def test_new_songs_per_run_and_the_pool_playlist(svc):
+    service, client, _ = svc
+    client.playlists["poolpl"] = {"name": "4 Collection - Candlelight", "owner_id": ME, "items": []}
+    with pytest.raises(ToolError, match="1-10"):
+        run(service.config("candlelight", new_songs_per_run=0))
+    run(service.config("candlelight", new_songs_per_run=2, pool_playlist_id="poolpl"))
+    assert run(service.status("candlelight"))["new_songs_due"] == 2
+    first = run(service.pool_add("candlelight", "t960", 3, "fits"))
+    assert first["pool_playlist"] == "added"
+    st = run(service.status("candlelight"))
+    assert st["new_songs_due"] == 1 and st["new_song_due"] is True
+    run(service.pool_add("candlelight", "t962", 1, "fits"))
+    assert run(service.status("candlelight"))["new_songs_due"] == 0
+
+    def listed():
+        return [t["uri"] for t in client.playlists["poolpl"]["items"]]
+
+    assert listed() == ["spotify:track:t960", "spotify:track:t962"]
+    off = run(service.pool_set_active("candlelight", "t960", False))
+    assert off["pool_playlist"] == "removed" and listed() == ["spotify:track:t962"]
+    run(service.pool_set_active("candlelight", "t960", True))
+    run(service.pool_set_active("candlelight", "t962", True))  # unchanged: nothing synced
+    assert listed() == ["spotify:track:t962", "spotify:track:t960"]  # back once, never twice
+    run(service.config("candlelight", pool_playlist_id=""))
+    assert "pool_playlist" not in run(service.pool_set_active("candlelight", "t960", False))

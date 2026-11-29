@@ -305,6 +305,12 @@ class Store:
                 self._EVENT_INSERT, (rotation_id, track_id, event, _now(), actor, reason)
             )
 
+    def new_songs_on(self, rotation_id: str, day: str) -> int:
+        return self._db.execute(
+            "SELECT COUNT(*) FROM pool WHERE rotation_id=? AND source='new' AND added_on=?",
+            (rotation_id, day),
+        ).fetchone()[0]
+
     def last_new_song_date(self, rotation_id: str) -> str | None:
         r = self._db.execute(
             "SELECT MAX(added_on) AS d FROM pool WHERE rotation_id=? AND source='new'",
