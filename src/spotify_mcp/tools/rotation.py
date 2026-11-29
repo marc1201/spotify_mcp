@@ -31,6 +31,19 @@ def register(mcp: FastMCP) -> None:
         return await get_service().library_check(uris, rotation=rotation, refresh=refresh)
 
     @mcp.tool
+    async def find_tracks(
+        queries: list[dict], rotation: str | None = None, market: str | None = None
+    ) -> dict:
+        """Find up to 50 songs in one call: queries = [{"title": ..., "artist": ...}]. For each,
+        match is the first result with the same title and artist (remaster and feat. suffixes
+        ignored), alternatives are the other exact matches (pick the original album version), and
+        with no exact match, candidates are the top results. Each match carries uri, album and
+        release_date. With a rotation, each match also says in_pool, the owned playlists that
+        hold it, and on_live_lists (other rotations' live dated lists). Use it to build or extend
+        a pool instead of one search per song."""
+        return await get_service().find_tracks(queries, rotation=rotation, market=market)
+
+    @mcp.tool
     async def rotation_pool_add(
         uri: str,
         movement: int,

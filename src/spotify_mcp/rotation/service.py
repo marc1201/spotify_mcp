@@ -53,6 +53,9 @@ NEW_SONGS_MAX = 10
 ROTATION_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 LANG_RE = re.compile(r"^[a-z]{2}$")  # ISO 639-1
 ENRICH_MAX = 100
+FIND_MAX = 50  # queries per find_tracks call
+FIND_CONCURRENCY = 4  # searches in flight at once, gentle on Spotify's rate limit
+FIND_TEXT_MAX = 200
 YEAR_MIN, YEAR_MAX = 1900, 2100
 DATE_TOKENS = re.compile(
     r"\{(date|dd|mm|yy|yyyy)(?::([^{}]+))?\}"
@@ -679,6 +682,79 @@ class RotationService:
                 raise ToolError(f"track not found: {uri}")
             checked.append(self._check_track(rotation, track, live))
         return {"tracks": checked, "index_refreshed_at": refreshed}
+
+    @staticmethod
+    def _found(t: Json) -> Json:
+        return {
+            "uri": t.get("uri"),
+            "title": t.get("name"),
+            "artists": t.get("artists"),
+            "album": t.get("album"),
+            "release_date": t.get("release_date"),
+            "duration_ms": t.get("duration_ms"),
+            **({"is_playable": t["is_playable"]} if "is_playable" in t else {}),
+        }
+
+    @_boundary
+    async def find_tracks(
+        self, queries: list[Any], rotation: str | None = None, market: str | None = None
+    ) -> Json:
+        """Search many songs at once. Each query is {title, artist}; a match has the same
+        normalized title and one of its artists the same normalized name (remaster and feat.
+        suffixes ignored), first in Spotify's order. The other exact matches come back as
+        alternatives (album version vs. compilation); with no exact match, the top results come
+        back as candidates. With a rotation, each match also says whether it is in the pool, on
+        your playlists, or on another rotation's live list."""
+        if not queries or len(queries) > FIND_MAX:
+            raise ToolError(f"pass 1-{FIND_MAX} queries")
+        wanted = []
+        for q in queries:
+            if not isinstance(q, dict) or not q.get("title") or not q.get("artist"):
+                raise ToolError("each query needs title and artist")
+            title = self._text(str(q["title"]).replace('"', " "), "title", FIND_TEXT_MAX)
+            artist = self._text(str(q["artist"]).replace('"', " "), "artist", FIND_TEXT_MAX)
+            wanted.append((title, artist))
+        cfg = self._cfg(rotation) if rotation else None
+        market = market or (cfg["market"] if cfg else None)
+        gate = asyncio.Semaphore(FIND_CONCURRENCY)
+
+        async def one(title: str, artist: str) -> list[Json]:
+            async with gate:
+                found = await self._client.search(
+                    f'track:"{title}" artist:"{artist}"', ["track"], limit=10, market=market
+                )
+            return [t for t in found.get("tracks", []) if t and t.get("uri")]
+
+        results = await asyncio.gather(*(one(t, a) for t, a in wanted))
+        live = None
+        if cfg is not None:
+            await self._ensure_library_index(cfg, refresh=False)
+            live = self._live_index(rotation)
+        out = []
+        for (title, artist), tracks in zip(wanted, results, strict=True):
+            key = norm_key(title, artist)
+            exact = [
+                t
+                for t in tracks
+                if any(norm_key(t.get("name") or "", a) == key for a in t.get("artists") or [])
+            ]
+            row: Json = {"query": {"title": title, "artist": artist}}
+            if exact:
+                row["match"] = self._found(exact[0])
+                row["alternatives"] = [self._found(t) for t in exact[1:4]]
+                if cfg is not None:
+                    chk = self._check_track(rotation, exact[0], live)
+                    row["match"].update(
+                        in_pool=chk["in_pool"],
+                        playlists=chk["playlists"],
+                        on_live_lists=chk["on_live_lists"],
+                    )
+            else:
+                row["match"] = None
+                row["candidates"] = [self._found(t) for t in tracks[:3]]
+            out.append(row)
+        found = sum(1 for r in out if r["match"])
+        return {"results": out, "found": found, "not_found": len(out) - found}
 
     @_boundary
     async def pool_add(

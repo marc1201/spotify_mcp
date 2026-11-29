@@ -90,6 +90,18 @@ class FakeClient:
             raise ToolError(f"Not found (404): {id_or_uri}")
         return dict(t)
 
+    async def search(self, q, types, limit=10, market=None, offset=0):
+        import re
+
+        self.calls.append(("search", q, market))
+        title, artist = re.fullmatch(r'track:"(.*)" artist:"(.*)"', q).groups()
+        hits = [
+            t
+            for t in self.catalog.values()
+            if title.lower() in t["name"].lower() and artist.lower() in t["artists"][0].lower()
+        ]
+        return {"tracks": [dict(t) for t in hits[:limit]]}
+
     async def create_playlist(self, name, public=False, collaborative=False, description=None):
         self.calls.append(("create_playlist", name, public, description))
         await asyncio.sleep(0)  # a real network call yields here: concurrent runs can interleave
@@ -1002,3 +1014,30 @@ def test_languages_years_and_their_caps(svc):
     added = run(service.pool_add("candlelight", "t960", 3, "fits", lang="en"))
     assert added["lang"] == "en" and added["release_year"] == 0  # the fake has no release date
     assert run(service.pool_update("candlelight", "t960", lang=""))["changed"] == ["lang"]
+
+
+def test_find_tracks_resolves_many_songs_in_one_call(svc):
+    service, client, _ = svc
+    res = run(
+        service.find_tracks(
+            [
+                {"title": "Beyond", "artist": "Leon Bridges"},
+                {"title": "Simply Beautiful", "artist": "Al Green"},
+                {"title": "Nothing", "artist": "Nobody"},
+            ],
+            rotation="candlelight",
+        )
+    )
+    assert (res["found"], res["not_found"]) == (2, 1)
+    beyond, simply, nothing = res["results"]
+    assert beyond["match"]["uri"] == "spotify:track:t960"
+    assert beyond["match"]["in_pool"] is False and beyond["match"]["playlists"] == []
+    uris = {simply["match"]["uri"], *(a["uri"] for a in simply["alternatives"])}
+    assert uris == {"spotify:track:t901", "spotify:track:t961"}  # remasters match too
+    assert any(p["playlist_name"] == "3 Mood - Weekend" for p in simply["match"]["playlists"])
+    assert nothing["match"] is None and nothing["candidates"] == []
+    assert all(c[2] == "PT" for c in client.names("search"))  # the rotation's market
+    with pytest.raises(ToolError, match="1-50"):
+        run(service.find_tracks([{"title": "a", "artist": "b"}] * 51))
+    with pytest.raises(ToolError, match="title and artist"):
+        run(service.find_tracks([{"title": "a"}]))
