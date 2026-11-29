@@ -63,6 +63,11 @@ DATE_TOKENS = re.compile(
 TOKEN_FORMAT = {"dd": "%d", "mm": "%m", "yy": "%y", "yyyy": "%Y"}
 
 
+def is_int(value: Any) -> bool:
+    """A real integer: bool is an int in Python, but never a valid count or number here."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def release_year(release_date: str | None) -> int:
     """The year of an album release date ('1985-07-16', '1985-07' or '1985'); 0 when unknown."""
     head = (release_date or "")[:4]
@@ -238,7 +243,7 @@ class RotationService:
             pos = {"first": 1, "last": size}.get(pos.strip().lower(), pos)
             if isinstance(pos, str) and pos.strip().isdigit():
                 pos = int(pos)
-        if isinstance(pos, bool) or not isinstance(pos, int) or not 1 <= pos <= size:
+        if not is_int(pos) or not 1 <= pos <= size:
             raise ToolError(f"position must be 1-{size}, 'first' or 'last', got {value!r}")
         return pos
 
@@ -273,10 +278,7 @@ class RotationService:
                 good = (
                     isinstance(moves, list)
                     and moves
-                    and all(
-                        isinstance(x, int) and not isinstance(x, bool) and 1 <= x <= n_moves
-                        for x in moves
-                    )
+                    and all(is_int(x) and 1 <= x <= n_moves for x in moves)
                 )
                 if not good:
                     raise ToolError(f"movements must be a non-empty list of numbers 1-{n_moves}")
@@ -287,9 +289,7 @@ class RotationService:
     @staticmethod
     def _validate_weekend(cfg: Json) -> list[int]:
         value = cfg.get("weekend_skip_movements")
-        if not isinstance(value, list) or not all(
-            isinstance(m, int) and not isinstance(m, bool) for m in value
-        ):
+        if not isinstance(value, list) or not all(is_int(m) for m in value):
             raise ToolError("weekend_skip_movements must be a list of movement numbers; [] clears")
         skip = sorted(set(value))
         if not skip:
@@ -1473,7 +1473,7 @@ class RotationService:
                 "period_days",
             ):
                 v = changes.get(key)
-                if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 1):
+                if v is not None and (not is_int(v) or v < 1):
                     raise ToolError(f"{key} must be a positive integer")
             for key, cap in (
                 ("track_count", TRACK_COUNT_MAX),
@@ -1492,34 +1492,24 @@ class RotationService:
                 vb = changes["vintage_before"]
                 if vb == 0:
                     changes["vintage_before"] = None
-                elif (
-                    isinstance(vb, bool)
-                    or not isinstance(vb, int)
-                    or not YEAR_MIN <= vb <= YEAR_MAX
-                ):
+                elif not is_int(vb) or not YEAR_MIN <= vb <= YEAR_MAX:
                     raise ToolError(
                         f"vintage_before must be a year {YEAR_MIN}-{YEAR_MAX}, or 0 to clear"
                     )
             vm = changes.get("vintage_max")
-            if vm is not None and (isinstance(vm, bool) or not isinstance(vm, int) or vm < 0):
+            if vm is not None and (not is_int(vm) or vm < 0):
                 raise ToolError("vintage_max must be 0 or more")
             if "lang_max_pct" in changes:
                 lm = changes["lang_max_pct"]
                 if not isinstance(lm, dict) or not all(
-                    isinstance(k, str)
-                    and LANG_RE.match(k)
-                    and isinstance(v, int)
-                    and not isinstance(v, bool)
-                    and 1 <= v <= 100
+                    isinstance(k, str) and LANG_RE.match(k) and is_int(v) and 1 <= v <= 100
                     for k, v in lm.items()
                 ):
                     raise ToolError(
                         'lang_max_pct must map language codes to 1-100, e.g. {"fr": 30}; {} clears'
                     )
             nsr = changes.get("new_songs_per_run")
-            if nsr is not None and (
-                isinstance(nsr, bool) or not isinstance(nsr, int) or not 1 <= nsr <= NEW_SONGS_MAX
-            ):
+            if nsr is not None and (not is_int(nsr) or not 1 <= nsr <= NEW_SONGS_MAX):
                 raise ToolError(f"new_songs_per_run must be 1-{NEW_SONGS_MAX}")
             if "quarantine_playlist_id" in changes:
                 changes["quarantine_playlist_id"] = await self._owned_playlist_id(
