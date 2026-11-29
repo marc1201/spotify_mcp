@@ -768,3 +768,44 @@ def test_a_debut_is_owed_to_the_next_run_and_history_carries_uris(svc):
     assert not [t for t in nxt["tracks"] if t["bucket"] == "debut"]  # owed once, not forever
     hist = run(service.history("candlelight"))
     assert {t["uri"] for t in hist[0]["tracks"]} == {t["uri"] for t in res["tracks"]}
+
+
+def test_exclude_and_pin_steer_one_run_without_touching_the_pool(svc):
+    service, _, clock = svc
+    pool = run(service.pool_list("candlelight", sort="movement"))
+    sades = [p["uri"] for p in pool if p["artist"] == "Sade"]
+    run(service.config("candlelight", position_rules=[{"position": "first", "artist": "Sade"}]))
+    base = run(service.generate("candlelight", dry_run=True))
+    out = base["tracks"][5]["uri"]
+    opener, closer = sades[-1], sades[-2]
+    kw = {
+        "exclude": [out, "spotify:track:t999"],
+        "pin": [{"position": "first", "uri": opener}, {"position": "last", "uri": closer}],
+    }
+    dry = run(service.generate("candlelight", dry_run=True, **kw))
+    assert dry["tracks"][0]["uri"] == opener and dry["tracks"][-1]["uri"] == closer
+    assert out not in {t["uri"] for t in dry["tracks"]}
+    assert [(h["uri"], h["reason"]) for h in dry["held_back"]] == [(out, "excluded for this run")]
+    assert dry["exclude_not_in_pool"] == ["spotify:track:t999"]
+    rules = {r["position"]: r for r in dry["rule_report"]["position_rules"]}
+    assert set(rules) == {1, 24} and all(r["met"] and r["pinned"] for r in rules.values())
+    real = run(service.generate("candlelight", **kw))
+    assert [t["uri"] for t in real["tracks"]] == [t["uri"] for t in dry["tracks"]]
+    assert run(service.status("candlelight"))["pool"]["inactive"] == 0  # nothing switched off
+
+    clock.advance()
+    with pytest.raises(ToolError, match="R1"):
+        run(service.generate("candlelight", dry_run=True, pin=[{"position": 1, "uri": opener}]))
+    with pytest.raises(ToolError, match="held back"):
+        run(
+            service.generate(
+                "candlelight",
+                dry_run=True,
+                exclude=[sades[0]],
+                pin=[{"position": 2, "uri": sades[0]}],
+            )
+        )
+    with pytest.raises(ToolError, match="not an active track"):
+        run(service.generate("candlelight", dry_run=True, pin=[{"position": 2, "uri": "t999"}]))
+    with pytest.raises(ToolError, match="position must be"):
+        run(service.generate("candlelight", dry_run=True, pin=[{"position": 25, "uri": sades[3]}]))

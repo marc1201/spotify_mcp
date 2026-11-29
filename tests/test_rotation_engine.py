@@ -247,3 +247,22 @@ def test_debut_moves_to_a_movement_with_room_or_is_logged():
     )
     assert "m0" in sel.movements and "m1" not in sel.movements
     assert "debut m1 not placed" in sel.relaxations  # never dropped silently
+
+
+def test_track_pins_come_before_artist_rules():
+    pool = build_pool()
+    sades = [s for s in pool if s["artist"] == "Sade"]
+    for s in sades:
+        s["count"] = 1
+    star = sades[-1]
+    star["count"] = 0  # least played: the artist rule alone would take exactly this track
+    rules = [
+        {"position": 1, "artist": "Sade"},
+        {"position": 24, "artist": "Sade", "track_id": star["id"]},
+    ]
+    sel = engine.select(pool, dt.date(2026, 11, 1), random.Random(1), CFG, position_rules=rules)
+    assert sel.tracks[-1]["id"] == star["id"] and sel.pinned[24] == star["id"]
+    assert sel.tracks[0]["artist"] == "Sade" and sel.tracks[0]["id"] != star["id"]
+    gone = [{"position": 2, "artist": "X", "track_id": "nope"}]
+    sel = engine.select(pool, dt.date(2026, 11, 1), random.Random(1), CFG, position_rules=gone)
+    assert sel.relaxations == ["position 2: pinned track nope not placed"]

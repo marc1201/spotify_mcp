@@ -53,14 +53,23 @@ def register(mcp: FastMCP) -> None:
         date: str | None = None,
         dry_run: bool = False,
         force: bool = False,
+        exclude: list[str] | None = None,
+        pin: list[dict] | None = None,
     ) -> dict:
         """Build the day's playlist: pick the tracks by the rotation rules, create the dated
         playlist, record the run, and unfollow daily playlists beyond retention. Returns playlist
         id/url, `public` as Spotify reports it (Spotify ignores the private flag for API-created
         playlists, so it is public unless made private in the app), the tracks in order with
-        movement, bucket and gap, the rule report and any relaxations. A second call for the same date returns the existing run unless force=true,
-        which replaces the playlist and that date's records. dry_run=true only picks."""
-        return await get_service().generate(rotation, date, dry_run=dry_run, force=force)
+        movement, bucket and gap, the rule report, any relaxations, and held_back (tracks kept
+        out of this run, with the reason). A second call for the same date returns the existing
+        run unless force=true, which replaces that date's list and records. dry_run=true only
+        picks. For this run only, without touching the pool: exclude = track uris to leave out;
+        pin = [{"position": 1 | "first" | "last", "uri": ...}] puts exact pool tracks at those
+        slots, overriding the config's position rule there. Pass the same exclude and pin to the
+        dry run and the real run, and they pick the same list."""
+        return await get_service().generate(
+            rotation, date, dry_run=dry_run, force=force, exclude=exclude, pin=pin
+        )
 
     @mcp.tool
     async def rotation_pool_set_active(

@@ -189,6 +189,18 @@ class RotationService:
             raise ToolError("name_template date format renders nothing")
         return t
 
+    @staticmethod
+    def _position(value: Any, size: int) -> int:
+        """A 1-based slot from a number, a digit string, 'first' or 'last'."""
+        pos = value
+        if isinstance(pos, str):
+            pos = {"first": 1, "last": size}.get(pos.strip().lower(), pos)
+            if isinstance(pos, str) and pos.strip().isdigit():
+                pos = int(pos)
+        if isinstance(pos, bool) or not isinstance(pos, int) or not 1 <= pos <= size:
+            raise ToolError(f"position must be 1-{size}, 'first' or 'last', got {value!r}")
+        return pos
+
     def _validate_position_rules(self, cfg: Json, rotation: str, value: Any) -> list[Json]:
         if not isinstance(value, list):
             raise ToolError(
@@ -205,15 +217,7 @@ class RotationService:
                 raise ToolError(
                     "each position rule needs position (1-based, 'first' or 'last') and artist"
                 )
-            pos = rule["position"]
-            if isinstance(pos, str):
-                pos = {"first": 1, "last": size}.get(pos.strip().lower(), pos)
-                if isinstance(pos, str) and pos.strip().isdigit():
-                    pos = int(pos)
-            if isinstance(pos, bool) or not isinstance(pos, int) or not 1 <= pos <= size:
-                raise ToolError(
-                    f"position must be 1-{size}, 'first' or 'last', got {rule['position']!r}"
-                )
+            pos = self._position(rule["position"], size)
             if pos in seen:
                 raise ToolError(f"position {pos} is given twice")
             seen.add(pos)
@@ -541,12 +545,56 @@ class RotationService:
 
     @_boundary
     async def generate(
-        self, rotation: str, date: str | None = None, dry_run: bool = False, force: bool = False
+        self,
+        rotation: str,
+        date: str | None = None,
+        dry_run: bool = False,
+        force: bool = False,
+        exclude: list[str] | None = None,
+        pin: list[Json] | None = None,
     ) -> Json:
         async with self._lock(rotation):
-            return await self._generate(rotation, date, dry_run, force)
+            return await self._generate(rotation, date, dry_run, force, exclude, pin)
 
-    async def _generate(self, rotation: str, date: str | None, dry_run: bool, force: bool) -> Json:
+    def _run_pins(
+        self, cfg: Json, day: dt.date, by_id: dict[str, Json], held: dict[str, str], pin: list[Any]
+    ) -> list[Json]:
+        """This run's exact-track pins as engine position rules. Each must be an active pool track,
+        not held back, and not played within the last two periods (R1 is never relaxed)."""
+        if len(pin) > cfg["track_count"]:
+            raise ToolError(f"at most {cfg['track_count']} pins")
+        out: list[Json] = []
+        for p in pin:
+            if not isinstance(p, dict) or "position" not in p or "uri" not in p:
+                raise ToolError("each pin needs position (1-based, 'first' or 'last') and uri")
+            pos = self._position(p["position"], cfg["track_count"])
+            tid = parse_id(str(p["uri"]))
+            row = by_id.get(tid)
+            if row is None:
+                raise ToolError(f"pinned {p['uri']} is not an active track of this pool")
+            if tid in held:
+                raise ToolError(f"{row['title']} is pinned and held back ({held[tid]})")
+            last = row["last_played"]
+            if last:
+                gap = engine.gap_of({"last": dt.date.fromisoformat(last)}, day, cfg["period_days"])
+                if engine.bucket_of(gap) == "X":
+                    raise ToolError(
+                        f"{row['title']} played on {last}: no repeat within two periods (R1)"
+                    )
+            if any(o["position"] == pos or o["track_id"] == tid for o in out):
+                raise ToolError(f"pin at position {pos} repeats a position or a track")
+            out.append({"position": pos, "artist": row["primary_artist"], "track_id": tid})
+        return out
+
+    async def _generate(
+        self,
+        rotation: str,
+        date: str | None,
+        dry_run: bool,
+        force: bool,
+        exclude: list[str] | None = None,
+        pin: list[Json] | None = None,
+    ) -> Json:
         cfg = self._cfg(rotation)
         day = self._date(cfg, date)
         d = day.isoformat()
@@ -575,10 +623,22 @@ class RotationService:
             for r in pool
             if r["source"] == "new" and r["added_on"] == d and not r["debut_on"]
         }
+        if len(exclude or []) > TRACK_COUNT_MAX:
+            raise ToolError(f"at most {TRACK_COUNT_MAX} tracks to exclude")
+        exclude_unknown = []
+        for uri in exclude or []:
+            tid = parse_id(uri)
+            if tid in by_id:
+                held[tid] = "excluded for this run"
+            elif self._store.pool_track(rotation, tid) is None:
+                exclude_unknown.append(uri)
         ecfg = engine_config(cfg)
         period = cfg["period_days"]
         rng = random.Random(f"{rotation}:{d}")  # same seed => dry run and real run agree
-        rules = cfg.get("position_rules") or []
+        pins = self._run_pins(cfg, day, by_id, held, pin or [])
+        pinned_at = {p["position"] for p in pins}
+        rules = [r for r in cfg.get("position_rules") or [] if r["position"] not in pinned_at]
+        rules += pins
         candidates = [self._engine_track(r, cfg["movements"]) for r in pool]
         for t in candidates:
             if t["id"] in held:
@@ -621,18 +681,22 @@ class RotationService:
         if rules:
             by_pos = {t["position"]: t for t in tracks}
             report["position_rules"] = []
-            for r in rules:
+            for r in sorted(rules, key=lambda r: r["position"]):
                 t = by_pos.get(r["position"])
-                met = t is not None and t["artist"].casefold() == r["artist"].casefold()
-                report["position_rules"].append(
-                    {
-                        "position": r["position"],
-                        "artist": r["artist"],
-                        "met": met,
-                        "track": t["title"] if t else None,
-                        "from_movement": by_id[t["track_id"]]["movement"] if t else None,
-                    }
-                )
+                if r.get("track_id"):
+                    met = t is not None and t["track_id"] == r["track_id"]
+                else:
+                    met = t is not None and t["artist"].casefold() == r["artist"].casefold()
+                entry = {
+                    "position": r["position"],
+                    "artist": r["artist"],
+                    "met": met,
+                    "track": t["title"] if t else None,
+                    "from_movement": by_id[t["track_id"]]["movement"] if t else None,
+                }
+                if r.get("track_id"):
+                    entry["pinned"] = by_id[r["track_id"]]["title"]
+                report["position_rules"].append(entry)
         name = self._name(cfg, day)
         description = self._description(report, [t for t in tracks if t["bucket"] == "debut"])
         result = {
@@ -654,6 +718,8 @@ class RotationService:
                 for tid, why in held.items()
             ],
         }
+        if exclude_unknown:
+            result["exclude_not_in_pool"] = exclude_unknown
         if dry_run:
             return result
 

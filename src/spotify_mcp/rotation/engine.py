@@ -75,8 +75,9 @@ def select(
     artist_cap, lookahead_margin. `rng` must be seeded by the caller with the rotation
     and the date so that a dry run and the real run agree. Each position rule is a dict
     {position: 1-based slot, artist: primary artist, movements?: the movements its track may come
-    from (default: the slot's own)}; its track is reserved before anything else, least played
-    first, and a rule that cannot be met is logged in relaxations, never an error."""
+    from (default: the slot's own), track_id?: that exact track instead of the artist's least
+    played one}; its track is reserved before anything else, least played first, and a rule that
+    cannot be met is logged in relaxations, never an error."""
     pool = sorted(pool, key=lambda s: s["id"])
     size, per_movement = cfg["size"], cfg["per_movement"]
     n_movements = cfg.get("movements", 4)
@@ -141,9 +142,26 @@ def select(
     def of(*buckets: str) -> list[Track]:
         return [s for s in elig if bucket(s) in buckets]
 
-    for rule in position_rules:  # 2. position rules reserve their slot's track first
+    # 2. position rules reserve their slot's track first; exact tracks before artist rules, so an
+    # artist rule cannot take a track that is pinned elsewhere
+    for rule in sorted(position_rules, key=lambda r: (not r.get("track_id"), int(r["position"]))):
         pos, artist = int(rule["position"]), str(rule["artist"])
-        m, local = (pos - 1) // per_movement + 1, (pos - 1) % per_movement
+        m, local = moves[(pos - 1) // per_movement], (pos - 1) % per_movement
+        if rule.get("track_id"):
+            pick = next(
+                (
+                    s
+                    for s in elig
+                    if s["id"] == rule["track_id"] and ok(s, relax_move=True, protect=False)
+                ),
+                None,
+            )
+            if pick is None:
+                relaxations.append(f"position {pos}: pinned track {rule['track_id']} not placed")
+            else:
+                add(pick, move=m)
+                pins[pick["id"]] = (m, local)
+            continue
         allowed = set(rule.get("movements") or [m])  # movements the track may come from
         cands = sorted((s for s in elig if s["artist"].casefold() == artist.casefold()), key=key)
         own = [s for s in cands if s["move"] in allowed]
