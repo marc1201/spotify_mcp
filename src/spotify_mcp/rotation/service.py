@@ -562,21 +562,29 @@ class RotationService:
         pool = self._pool_view(rotation, before=d, active_only=True)
         if not pool:
             raise ToolError("the pool is empty: run rotation_seed first")
-        debut_ids = {r["track_id"] for r in pool if r["debut_on"] == d}
+        by_id = {r["track_id"]: r for r in pool}
+        # A new song debuts on the first run on or after the day it was added (a rotation that
+        # does not run that day still owes it); one added with debut=false sits that day out.
+        debut_ids = {
+            r["track_id"]
+            for r in pool
+            if r["debut_on"] and r["debut_on"] <= d and r["last_played"] is None
+        }
+        held: dict[str, str] = {
+            r["track_id"]: "added today without a debut"
+            for r in pool
+            if r["source"] == "new" and r["added_on"] == d and not r["debut_on"]
+        }
         ecfg = engine_config(cfg)
         period = cfg["period_days"]
         rng = random.Random(f"{rotation}:{d}")  # same seed => dry run and real run agree
         rules = cfg.get("position_rules") or []
-        sel = engine.select(
-            [self._engine_track(r, cfg["movements"]) for r in pool],
-            day,
-            rng,
-            ecfg,
-            debut_ids,
-            position_rules=rules,
-        )
+        candidates = [self._engine_track(r, cfg["movements"]) for r in pool]
+        for t in candidates:
+            if t["id"] in held:
+                t["active"] = False
+        sel = engine.select(candidates, day, rng, ecfg, debut_ids, position_rules=rules)
 
-        by_id = {r["track_id"]: r for r in pool}
         tracks = []
         for pos, t in enumerate(sel.tracks, 1):
             row = by_id[t["id"]]
@@ -636,6 +644,15 @@ class RotationService:
             "tracks": tracks,
             "rule_report": report,
             "relaxations": sel.relaxations,
+            "held_back": [
+                {
+                    "uri": by_id[tid]["uri"],
+                    "title": by_id[tid]["title"],
+                    "artist": by_id[tid]["primary_artist"],
+                    "reason": why,
+                }
+                for tid, why in held.items()
+            ],
         }
         if dry_run:
             return result
@@ -779,6 +796,7 @@ class RotationService:
                     "tracks": [
                         {
                             "position": t["position"],
+                            "uri": t["uri"],
                             "title": t["title"],
                             "artist": t["primary_artist"],
                             "movement": t["movement"],

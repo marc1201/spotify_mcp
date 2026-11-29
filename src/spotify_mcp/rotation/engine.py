@@ -80,6 +80,7 @@ def select(
     pool = sorted(pool, key=lambda s: s["id"])
     size, per_movement = cfg["size"], cfg["per_movement"]
     n_movements = cfg.get("movements", 4)
+    moves = list(range(1, n_movements + 1))
     period = cfg.get("period_days", 1)
     cap_34, cap_345, min_fresh = cfg["cap_3_4"], cfg["cap_3_5"], cfg["min_fresh"]
     artist_cap, margin = cfg["artist_cap"], cfg["lookahead_margin"]
@@ -160,9 +161,19 @@ def select(
             continue
         add(pick, move=m)
         pins[pick["id"]] = (m, local)
-    for s in elig:  # 3. debuts
-        if s["id"] in debut_ids and ok(s, protect=False):
+    for s in elig:  # 3. debuts: each placed, moved to the nearest movement with room, or logged
+        if s["id"] not in debut_ids:
+            continue
+        if ok(s, protect=False):
             add(s)
+            continue
+        room = [m for m in moves if per_move[m] < per_movement]
+        if room and ok(s, relax_move=True, protect=False):
+            m = min(room, key=lambda m: (abs(m - s["move"]), m))
+            add(s, move=m)
+            relaxations.append(f"debut {s['id']} moved to movement {m}")
+        else:
+            relaxations.append(f"debut {s['id']} not placed")
     fill(of("F"), stop=lambda: per_bucket["F"] >= min_fresh)  # 4. rested quota (R4)
     fill(of("A"))  # 5. short gaps up to the caps (R2, R3)
     fill(of("B"))
@@ -174,7 +185,7 @@ def select(
         if len(chosen) > before:
             relaxations.append("lookahead")
     if len(chosen) < size:
-        for m in sorted(range(1, n_movements + 1), key=lambda m: per_move[m]):
+        for m in sorted(moves, key=lambda m: per_move[m]):
             while per_move[m] < per_movement and len(chosen) < size:
                 c = next(
                     (s for s in sorted(elig, key=key) if ok(s, relax_move=True, protect=False)),

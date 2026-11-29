@@ -738,3 +738,33 @@ def test_snapshot_before_destructive_ops(tmp_path):
     gone = run(service.delete("candlelight", confirm=token))
     assert gone["snapshot"].endswith(".delete.bak.db")
     assert len(list(tmp_path.glob("*.bak.db"))) == 2
+
+
+def test_debut_false_sits_out_the_day_it_was_added(svc):
+    service, _, clock = svc
+    run(service.pool_add("candlelight", "t960", 3, "fits", debut=False))
+    res = run(service.generate("candlelight", dry_run=True))
+    assert "spotify:track:t960" not in {t["uri"] for t in res["tracks"]}
+    assert res["held_back"] == [
+        {
+            "uri": "spotify:track:t960",
+            "title": "Beyond",
+            "artist": "Leon Bridges",
+            "reason": "added today without a debut",
+        }
+    ]
+    tomorrow = (clock.day + dt.timedelta(days=1)).isoformat()
+    assert run(service.generate("candlelight", tomorrow, dry_run=True))["held_back"] == []
+
+
+def test_a_debut_is_owed_to_the_next_run_and_history_carries_uris(svc):
+    service, _, clock = svc
+    run(service.pool_add("candlelight", "t960", 3, "fits"))  # no run on the day it is added
+    clock.advance()
+    res = run(service.generate("candlelight"))
+    assert [t["uri"] for t in res["tracks"] if t["bucket"] == "debut"] == ["spotify:track:t960"]
+    clock.advance()
+    nxt = run(service.generate("candlelight", dry_run=True))
+    assert not [t for t in nxt["tracks"] if t["bucket"] == "debut"]  # owed once, not forever
+    hist = run(service.history("candlelight"))
+    assert {t["uri"] for t in hist[0]["tracks"]} == {t["uri"] for t in res["tracks"]}

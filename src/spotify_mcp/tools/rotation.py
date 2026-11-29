@@ -39,8 +39,10 @@ def register(mcp: FastMCP) -> None:
     ) -> dict:
         """Add a new song to the pool. movement 1-4 = first spark, drawing in, deep heat, afterglow;
         note = one line on why it fits. Refuses a track already in the pool or on any owned playlist
-        (unless allow_owned) and names where it was found. debut=true puts it in today's playlist.
-        It starts at the pool's lowest play count. actor: who decided (e.g. scheduled-task)."""
+        (unless allow_owned) and names where it was found. debut=true puts it in today's playlist,
+        or in the rotation's next run if it has none today; debut=false keeps it out of today's
+        list and lets it join from the next day. It starts at the pool's lowest play count.
+        actor: who decided (e.g. scheduled-task)."""
         return await get_service().pool_add(
             rotation, uri, movement, note, debut=debut, allow_owned=allow_owned, actor=actor
         )
@@ -80,7 +82,7 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool
     async def rotation_history(rotation: str = "candlelight", days: int = 14) -> list:
         """Daily runs of the last `days` days, newest first: playlist id/name, relaxations, and each
-        track with its movement, bucket and gap at pick."""
+        track with its uri, movement, bucket and gap at pick."""
         return await get_service().history(rotation, days=days)
 
     @mcp.tool(annotations={"destructiveHint": True})

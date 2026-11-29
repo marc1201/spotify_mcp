@@ -225,3 +225,25 @@ def test_position_rule_borrows_or_relaxes_when_it_cannot_be_met():
     )
     assert len(sel.tracks) == 24 and sel.pinned == {}
     assert sel.relaxations == ["position 24: no eligible Nobody track"]
+
+
+def test_debut_moves_to_a_movement_with_room_or_is_logged():
+    pool = build_pool()
+    today = dt.date(2026, 11, 1)
+
+    def new(i: str, artist: str, move: int) -> dict:
+        return dict(id=i, artist=artist, move=move, src_pos=99, count=0, last=None, active=True)
+
+    seven = [new(f"n{i}", f"New {i}", 2) for i in range(7)]  # one more than movement 2 holds
+    sel = engine.select(pool + seven, today, random.Random(1), CFG, {s["id"] for s in seven})
+    assert {s["id"] for s in seven} <= set(sel.movements) and len(sel.tracks) == 24
+    assert sel.movements["n6"] == 1  # nearest movement with room; ties go to the lower one
+    assert [r for r in sel.relaxations if r.startswith("debut")] == ["debut n6 moved to movement 1"]
+    assert collections.Counter(sel.movements.values()) == {1: 6, 2: 6, 3: 6, 4: 6}
+
+    twins = [new("m0", "Twin", 1), new("m1", "Twin", 1)]
+    sel = engine.select(
+        pool + twins, today, random.Random(1), {**CFG, "artist_cap": 1}, {"m0", "m1"}
+    )
+    assert "m0" in sel.movements and "m1" not in sel.movements
+    assert "debut m1 not placed" in sel.relaxations  # never dropped silently
