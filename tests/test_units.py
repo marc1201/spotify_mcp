@@ -50,6 +50,10 @@ def test_spotify_uri_and_split():
     ids, uris = split_ids_and_uris("album", [ID, f"spotify:album:{ID}"])
     assert ids == [ID, ID]
     assert uris == [f"spotify:album:{ID}", f"spotify:album:{ID}"]
+    # a URI is rebuilt, never passed through: no smuggled list entry, no other type
+    assert spotify_uri("track", f"spotify:album:{ID}") == f"spotify:track:{ID}"
+    smuggled = spotify_uri("track", f"spotify:track:{ID},spotify:album:{ID}")
+    assert smuggled == f"spotify:track:{ID}" and "," not in smuggled
 
 
 def test_regime_segment():
@@ -139,3 +143,88 @@ def test_library_and_follow_use_query_uris_in_restricted():
     asyncio.run(client.follow_playlist("PL"))
     assert (captured["method"], captured["path"]) == ("PUT", "/me/library")
     assert captured["params"] == {"uris": "spotify:playlist:PL"}
+
+
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("get_item", ("../me/player", ID)),
+        ("get_items_batch", ("playlist", [ID])),
+        ("get_saved", ("track/../../me/player",)),
+        ("save_to_library", ("artist", [ID])),
+        ("remove_from_library", ("track:x,spotify:album", [ID])),
+        ("check_saved", ("user", [ID])),
+        ("follow", ("track", [ID])),
+        ("unfollow", ("../player", [ID])),
+        ("check_following", ("", [ID])),
+    ],
+)
+def test_item_type_outside_its_set_never_reaches_a_request(method, args):
+    """An item type becomes a path segment and part of a URI, so one outside the method's fixed set
+    is refused before any request is built (FULL builds paths from it, RESTRICTED URIs)."""
+    import asyncio
+
+    import httpx
+    from fastmcp.exceptions import ToolError
+
+    from spotify_mcp.client import SpotifyClient
+
+    calls: list = []
+
+    async def fake_json(m, path, **kw):
+        calls.append(path)
+        return None
+
+    for regime in (Regime.FULL, Regime.RESTRICTED):
+        client = SpotifyClient(httpx.AsyncClient())
+        client._regime = regime
+        client._json = fake_json  # type: ignore[method-assign]
+        with pytest.raises(ToolError, match="item_type must be one of"):
+            asyncio.run(getattr(client, method)(*args))
+        assert calls == []
+
+
+def test_allowed_item_types_still_build_their_paths():
+    import asyncio
+
+    import httpx
+
+    from spotify_mcp.client import SpotifyClient
+
+    client = SpotifyClient(httpx.AsyncClient())
+    client._regime = Regime.FULL
+    paths: list = []
+
+    async def fake_json(m, path, **kw):
+        paths.append(path)
+        return None
+
+    client._json = fake_json  # type: ignore[method-assign]
+    asyncio.run(client.get_item("album", ID))
+    asyncio.run(client.get_saved("audiobook"))
+    asyncio.run(client.check_following("user", ["some.user_name"]))
+    asyncio.run(client.get_items_batch("chapter", [ID]))
+    asyncio.run(client.save_to_library("show", [ID]))
+    asyncio.run(client.remove_from_library("episode", [ID]))
+    asyncio.run(client.check_saved("track", [ID]))
+    asyncio.run(client.follow("artist", [ID]))
+    asyncio.run(client.unfollow("user", ["some.user_name"]))
+    assert paths == [
+        f"/albums/{ID}",
+        "/me/audiobooks",
+        "/me/following/contains",
+        "/chapters",
+        "/me/shows",
+        "/me/episodes",
+        "/me/tracks/contains",
+        "/me/following",
+        "/me/following",
+    ]
+
+
+@pytest.mark.parametrize("bad", [None, 1, ["track"]])
+def test_check_type_refuses_non_strings(bad):
+    from spotify_mcp.client import LIBRARY_TYPES, check_type
+
+    with pytest.raises(SpotifyBadRequest):
+        check_type(bad, LIBRARY_TYPES)

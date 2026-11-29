@@ -61,13 +61,33 @@ def parse_id(id_or_uri: str) -> str:
 
 
 def spotify_uri(item_type: str, id_or_uri: str) -> str:
-    s = str(id_or_uri).strip()
-    return s if s.startswith("spotify:") else f"spotify:{item_type}:{parse_id(s)}"
+    """`spotify:<item_type>:<id>`, always rebuilt from the parsed id: a caller's URI is never passed
+    through, so it cannot carry a comma (an extra entry in a `uris=` list) or another type."""
+    return f"spotify:{item_type}:{parse_id(id_or_uri)}"
 
 
 def split_ids_and_uris(item_type: str, items: Iterable[str]) -> tuple[list[str], list[str]]:
     items = list(items)
     return [parse_id(x) for x in items], [spotify_uri(item_type, x) for x in items]
+
+
+# The item types a caller may name. A type becomes a path segment (`/{type}s`) and part of a
+# `spotify:{type}:{id}` URI, so it is checked against a fixed set like an id goes through parse_id.
+ITEM_TYPES = frozenset(
+    {"track", "album", "artist", "playlist", "show", "episode", "audiobook", "chapter"}
+)
+BATCH_TYPES = ITEM_TYPES - {"playlist"}
+LIBRARY_TYPES = frozenset({"track", "album", "episode", "show", "audiobook"})
+FOLLOW_TYPES = frozenset({"artist", "user"})
+
+
+def check_type(item_type: object, allowed: frozenset[str]) -> str:
+    """`item_type` when it is one of `allowed`, else SpotifyBadRequest — never a free string."""
+    if not isinstance(item_type, str) or item_type not in allowed:
+        raise SpotifyBadRequest(
+            f"item_type must be one of: {', '.join(sorted(allowed))}", status=400
+        )
+    return item_type
 
 
 def _plural(item_type: str) -> str:
@@ -369,6 +389,7 @@ class SpotifyClient:
     async def get_item(
         self, item_type: str, id_or_uri: str, market: str | None = None
     ) -> Json | None:
+        item_type = check_type(item_type, ITEM_TYPES)
         params = {"market": market} if market else None
         data = await self._json(
             "GET", f"/{_plural(item_type)}/{parse_id(id_or_uri)}", params=params
@@ -377,6 +398,7 @@ class SpotifyClient:
 
     @_api
     async def get_items_batch(self, item_type: str, ids: list[str]) -> list[Json | None]:
+        item_type = check_type(item_type, BATCH_TYPES)
         await self._ensure_full("get_items_batch", "Fetch items one at a time with get_item.")
         idlist = [parse_id(x) for x in ids]
         data = await self._json("GET", f"/{_plural(item_type)}", params={"ids": ",".join(idlist)})
@@ -533,6 +555,7 @@ class SpotifyClient:
     async def get_saved(
         self, item_type: str, limit: int = 50, offset: int = 0, market: str | None = None
     ) -> list[Json]:
+        item_type = check_type(item_type, LIBRARY_TYPES)
         params = {"limit": min(50, limit), "offset": offset, "market": market}
         data = await self._json("GET", f"/me/{_plural(item_type)}", params=params)
         out = []
@@ -548,6 +571,7 @@ class SpotifyClient:
 
     @_api
     async def save_to_library(self, item_type: str, items: list[str]) -> Json:
+        item_type = check_type(item_type, LIBRARY_TYPES)
         ids, uris = split_ids_and_uris(item_type, items)
         if await self.regime() is Regime.FULL:
             await self._json("PUT", f"/me/{_plural(item_type)}", json={"ids": ids})
@@ -557,6 +581,7 @@ class SpotifyClient:
 
     @_api
     async def remove_from_library(self, item_type: str, items: list[str]) -> Json:
+        item_type = check_type(item_type, LIBRARY_TYPES)
         ids, uris = split_ids_and_uris(item_type, items)
         if await self.regime() is Regime.FULL:
             await self._json("DELETE", f"/me/{_plural(item_type)}", json={"ids": ids})
@@ -566,6 +591,7 @@ class SpotifyClient:
 
     @_api
     async def check_saved(self, item_type: str, items: list[str]) -> Json:
+        item_type = check_type(item_type, LIBRARY_TYPES)
         ids, uris = split_ids_and_uris(item_type, items)
         if await self.regime() is Regime.FULL:
             res = await self._json(
@@ -587,6 +613,7 @@ class SpotifyClient:
 
     @_api
     async def follow(self, item_type: str, items: list[str]) -> Json:
+        item_type = check_type(item_type, FOLLOW_TYPES)
         ids, uris = split_ids_and_uris(item_type, items)
         if await self.regime() is Regime.FULL:
             await self._json("PUT", "/me/following", params={"type": item_type}, json={"ids": ids})
@@ -596,6 +623,7 @@ class SpotifyClient:
 
     @_api
     async def unfollow(self, item_type: str, items: list[str]) -> Json:
+        item_type = check_type(item_type, FOLLOW_TYPES)
         ids, uris = split_ids_and_uris(item_type, items)
         if await self.regime() is Regime.FULL:
             await self._json(
@@ -607,6 +635,7 @@ class SpotifyClient:
 
     @_api
     async def check_following(self, item_type: str, items: list[str]) -> Json:
+        item_type = check_type(item_type, FOLLOW_TYPES)
         ids, uris = split_ids_and_uris(item_type, items)
         if await self.regime() is Regime.FULL:
             res = await self._json(
