@@ -63,7 +63,8 @@ def register(mcp: FastMCP) -> None:
         playlists, so it is public unless made private in the app), the tracks in order with
         movement, bucket and gap, the rule report, any relaxations, and held_back (tracks kept
         out of this run, with the reason). A second call for the same date returns the existing
-        run unless force=true, which replaces that date's list and records. dry_run=true only
+        run unless force=true, which refills that date's playlist (same link; a new one only if
+        it is gone) and replaces the date's records. dry_run=true only
         picks. For this run only, without touching the pool: exclude = track uris to leave out;
         pin = [{"position": 1 | "first" | "last", "uri": ...}] puts exact pool tracks at those
         slots, overriding the config's position rule there. Pass the same exclude and pin to the

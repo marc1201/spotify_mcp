@@ -228,3 +228,30 @@ def test_check_type_refuses_non_strings(bad):
 
     with pytest.raises(SpotifyBadRequest):
         check_type(bad, LIBRARY_TYPES)
+
+
+def test_replace_playlist_items_request_shape_by_regime():
+    import asyncio
+
+    import httpx
+
+    from spotify_mcp.client import SpotifyClient
+
+    client = SpotifyClient(httpx.AsyncClient())
+    captured: dict = {}
+
+    async def fake_json(method, path, **kw):
+        captured.update(method=method, path=path, json=kw.get("json"))
+        return {"snapshot_id": "s"}
+
+    client._json = fake_json  # type: ignore[method-assign]
+    for regime, seg in ((Regime.RESTRICTED, "items"), (Regime.FULL, "tracks")):
+        client._regime = regime
+        asyncio.run(client.replace_playlist_items("PL", ["spotify:track:abc"]))
+        assert captured == {
+            "method": "PUT",
+            "path": f"/playlists/PL/{seg}",
+            "json": {"uris": ["spotify:track:abc"]},
+        }
+    with pytest.raises(Exception, match="at most 100"):
+        asyncio.run(client.replace_playlist_items("PL", ["spotify:track:abc"] * 101))

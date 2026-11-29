@@ -504,6 +504,17 @@ class SpotifyClient:
         return _snapshot(data)
 
     @_api
+    async def replace_playlist_items(self, playlist_id: str, uris: list[str]) -> Json:
+        """Replace all of a playlist's items with `uris` (at most 100), keeping the playlist itself,
+        its link and the state set in the app."""
+        if len(uris) > 100:
+            raise SpotifyBadRequest("at most 100 items can replace a playlist's items", status=400)
+        data = await self._json(
+            "PUT", await self._playlist_items_url(playlist_id), json={"uris": uris}
+        )
+        return _snapshot(data)
+
+    @_api
     async def reorder_playlist_items(
         self, playlist_id: str, range_start: int, insert_before: int, range_length: int = 1
     ) -> Json:

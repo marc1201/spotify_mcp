@@ -814,12 +814,27 @@ class RotationService:
 
         # Spotify first. The store is written only once the playlist exists, in one transaction
         # that also drops the replaced records of a forced run, so history is never lost half-way.
-        created = await self._client.create_playlist(name, public=False, description=description)
-        pid = created["id"]
-        await self._client.add_playlist_items(pid, [t["uri"] for t in tracks])
+        # A forced run refills the date's playlist while it exists: same link, and whatever was
+        # set in the app (private) stays. Anything going wrong there falls back to a new playlist.
+        uris = [t["uri"] for t in tracks]
+        pid, refilled = None, False
+        if existing and existing["playlist_removed_at"] is None:
+            try:
+                await self._client.replace_playlist_items(existing["playlist_id"], uris)
+                pid, refilled = existing["playlist_id"], True
+            except ToolError as exc:
+                log.warning("rotation %s: refill failed, creating anew: %s", rotation, exc)
+        if pid is None:
+            created = await self._client.create_playlist(
+                name, public=False, description=description
+            )
+            pid = created["id"]
+            await self._client.add_playlist_items(pid, uris)
         # `public: false` is sent on create and again here, but Spotify ignores it for API-created
         # playlists (README, "Privacy"); the state it actually reports is read back below.
-        await self._client.set_playlist_details(pid, public=False, description=description)
+        await self._client.set_playlist_details(
+            pid, name=name if refilled else None, public=False, description=description
+        )
         self._store.record_run(
             rotation,
             {
@@ -842,7 +857,12 @@ class RotationService:
             replace=existing is not None,
         )
         log.info(
-            "rotation %s: created %s (%s), relaxations=%r", rotation, name, pid, sel.relaxations
+            "rotation %s: %s %s (%s), relaxations=%r",
+            rotation,
+            "refilled" if refilled else "created",
+            name,
+            pid,
+            sel.relaxations,
         )
         try:
             readback = await self._client.get_playlist(pid)
@@ -872,6 +892,7 @@ class RotationService:
             **result,
             "playlist_id": pid,
             "playlist_url": f"https://open.spotify.com/playlist/{pid}",
+            "refilled": refilled,  # a forced run kept the date's playlist and replaced its tracks
             "public": is_public,  # as Spotify reports it; None if the read-back failed
             "retention": retention,
         }

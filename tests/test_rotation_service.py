@@ -52,6 +52,7 @@ class FakeClient:
         self.catalog = {t["id"]: t for p in playlists.values() for t in p["items"]}
         self.calls: list[tuple] = []
         self.fail_next_create = False
+        self.fail_next_replace = False
         self.omit_owner_id = False
         self._n = 0
 
@@ -110,6 +111,16 @@ class FakeClient:
     async def add_playlist_items(self, playlist_id, uris, position=None):
         self.calls.append(("add_playlist_items", playlist_id, list(uris)))
         self.playlists[playlist_id]["items"].extend(self.catalog[u.split(":")[-1]] for u in uris)
+        return {"ok": True, "snapshot_id": "s"}
+
+    async def replace_playlist_items(self, playlist_id, uris):
+        self.calls.append(("replace_playlist_items", playlist_id, list(uris)))
+        if self.fail_next_replace:
+            self.fail_next_replace = False
+            raise ToolError("Spotify error 503: boom")
+        if playlist_id not in self.playlists:
+            raise ToolError("Not found (404): playlist")
+        self.playlists[playlist_id]["items"] = [self.catalog[u.split(":")[-1]] for u in uris]
         return {"ok": True, "snapshot_id": "s"}
 
     async def set_playlist_details(
@@ -312,19 +323,26 @@ def test_next_day_excludes_yesterday_and_force_replaces(svc):
     assert not {t["uri"] for t in d1["tracks"]} & {t["uri"] for t in d2["tracks"]}
     client.calls.clear()
     forced = run(service.generate("candlelight", force=True))
-    assert forced["playlist_id"] != d2["playlist_id"]
-    assert ("unfollow_playlist", d2["playlist_id"]) in client.calls
-    assert d2["playlist_id"] not in client.playlists
-    assert [t["uri"] for t in forced["tracks"]] == [
-        t["uri"] for t in d2["tracks"]
-    ]  # same seed, same pool
+    assert forced["playlist_id"] == d2["playlist_id"] and forced["refilled"] is True
+    assert client.names("create_playlist", "unfollow_playlist") == []
+    uris = [t["uri"] for t in forced["tracks"]]
+    assert client.names("replace_playlist_items") == [
+        ("replace_playlist_items", d2["playlist_id"], uris)
+    ]
+    assert uris == [t["uri"] for t in d2["tracks"]]  # same seed, same pool
     hist = run(service.history("candlelight"))
     assert [h["playlist_id"] for h in hist] == [forced["playlist_id"], d1["playlist_id"]]
+
+    del client.playlists[d2["playlist_id"]]  # deleted in the app: a forced run makes a new one
+    again = run(service.generate("candlelight", force=True))
+    assert again["playlist_id"] not in (d1["playlist_id"], d2["playlist_id"])
+    assert again["refilled"] is False and again["playlist_id"] in client.playlists
 
 
 def test_force_keeps_history_when_spotify_fails(svc):
     service, client, _ = svc
     first = run(service.generate("candlelight"))
+    client.fail_next_replace = True  # the refill fails, and so does the fallback
     client.fail_next_create = True
     with pytest.raises(ToolError, match="503"):
         run(service.generate("candlelight", force=True))
