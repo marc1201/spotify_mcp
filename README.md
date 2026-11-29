@@ -20,7 +20,7 @@ repository's history under `.claude/agents/`.
   `set -x`) and OAuth/connector security (base_url/issuer correctness, pinned redirect URIs, PKCE,
   127.0.0.1-only bind, SSRF guard on pagination). Its findings were applied — a path-traversal guard
   on Spotify IDs, hashing the token-cache key, a KEY-injection guard in `set-secret.sh`, scope trimming.
-- **`qa`** — `ruff` lint + format, an import / tool-registration smoke (all 55 tools), `pytest`, and a
+- **`qa`** — `ruff` lint + format, an import / tool-registration smoke (all tools), `pytest`, and a
   server boot-and-probe (401 + full OAuth discovery on a throwaway port).
 - **`dedup-reviewer`** — duplication review; applied the consolidations it found, kept the rest.
 
@@ -41,7 +41,7 @@ claude.ai ──OAuth(DCR+PKCE)──▶ mcp.example.com/mcp ──OAuthProxy─
 
 - **Server:** Python + FastMCP (`>=2.14,<3`), uvicorn on a unix socket from systemd on the VPS, or
   on `127.0.0.1:8080` off the box. Either way it is reachable only through the tunnel.
-- **55 tools:** playback, queue, devices, search/lookup, playlists, library, follow, profile, top items,
+- **58 tools:** playback, queue, devices, search/lookup, playlists, library, follow, profile, top items,
   and the daily rotation (below).
 - **Regime auto-detect:** Spotify's 2026 dev-mode split (FULL vs RESTRICTED endpoint sets) is detected
   on first authenticated call; library/follow/playlist paths route automatically. FULL-only tools
@@ -91,15 +91,17 @@ after Spotify succeeded.
 
 | Tool | Purpose |
 |---|---|
-| `rotation_status` | pool size, last run, `run_exists_today`, `new_song_due` + why, play-count spread, artists at the pool cap, `taste_brief` |
-| `library_check` | which owned playlists already hold a track (id, ISRC, or normalized title + artist) and whether it is in the pool; uses a 12-hour index |
+| `rotation_status` | pool size, last run, `run_exists_today`, `new_songs_due` (a count) + why, play-count spread, artists at the pool cap, the pool's languages, `release_years_missing`, `taste_brief` |
+| `library_check` | which owned playlists already hold a track (id, ISRC, or normalized title + artist), whether it is in the pool, and `on_live_lists` (other rotations' dated lists still on Spotify, always current); the playlists come from a 12-hour index |
+| `find_tracks` | up to 50 `{title, artist}` songs in one call: the exact match (remaster and feat. suffixes ignored), alternatives, or candidates; with a rotation also `in_pool`, owned playlists and `on_live_lists` |
 | `rotation_pool_add` | add a new song with a movement and a note; refuses duplicates and tracks already on an owned playlist |
-| `rotation_generate` | pick, create the dated playlist, record the run, apply retention; idempotent per date, `force` replaces, `dry_run` only picks |
+| `rotation_generate` | quarantine removed songs (if set up), pick, create the dated playlist, record the run, apply retention; idempotent per date, `force` refills the date's playlist (same link), `dry_run` only picks. For one run: `exclude` uris, `pin` exact tracks to slots. `held_back` says what sat out and why |
 | `rotation_pool_set_active` | veto or restore a track (history kept) |
 | `rotation_pool_list`, `rotation_history` | the pool with counts; the last N runs with buckets |
 | `rotation_seed` | import from playlists, movements spread evenly over each; `reset` wipes pool and history first |
-| `rotation_pool_update`, `rotation_delete` | change a track's movement or note; delete a whole rotation (two steps: the first call returns the confirm token). Reset and delete snapshot the database first (`data/rotation.<stamp>.<op>.bak.db`) and leave the rotation's playlists on Spotify, which retention then no longer tracks |
-| `rotation_config` | read or change the shape (track_count, movements, per_movement), period_days (1 daily, 7 weekly: gap rules count in periods), taste brief, name template (`{date}`, `{dd}.{mm}.`), artist cap, retention (days), pool floor, schedule, and position rules such as first and last slot by Sade |
+| `rotation_pool_set_lang`, `rotation_pool_enrich` | set the language of up to 100 tracks; look up missing release years, 100 per call |
+| `rotation_pool_update`, `rotation_delete` | change a track's movement, note or language; delete a whole rotation (two steps: the first call returns the confirm token). Reset and delete snapshot the database first (`data/rotation.<stamp>.<op>.bak.db`) and leave the rotation's playlists on Spotify, which retention then no longer tracks |
+| `rotation_config` | read or change the shape (track_count, movements, per_movement), period_days (1 daily, 7 weekly: gap rules count in periods), taste brief, name template (`{date}`, `{dd}.{mm}.`), artist cap, retention (days), pool floor, new-song schedule and `new_songs_per_run`, position rules such as first and last slot by Sade, `exclusive` (no song shared with another rotation's live list), `weekend_skip_movements`, `quarantine_playlist_id`, `pool_playlist_id`, and the caps per list `vintage_before`/`vintage_max` and `lang_max_pct` |
 
 Setup, once, from any chat with the connector: `rotation_seed` with the six volume playlist ids in
 order (Vol I first), then `rotation_pool_set_active(false)` for any track to leave out, then

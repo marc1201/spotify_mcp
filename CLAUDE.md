@@ -44,7 +44,7 @@ From the repository root. There is no Actions workflow, so the local run is the 
 
 1. `.venv/bin/ruff check src tests scripts`
 2. `.venv/bin/ruff format --check src tests scripts`
-3. Tool registration, which prints the tool count (55 today):
+3. Tool registration, which prints the tool count (58 today):
    `.venv/bin/python -c 'import asyncio; from fastmcp import FastMCP; from spotify_mcp.tools import register_all; m = FastMCP("qa"); register_all(m); print(len(asyncio.run(m.get_tools())))'`
 4. `.venv/bin/pytest -q`
 5. Only when `server.py`, `auth.py`, `settings.py` or `client.py` changed: start the server with
