@@ -37,7 +37,8 @@ claude.ai ──OAuth(DCR+PKCE)──▶ mcp.example.com/mcp ──OAuthProxy─
    tool calls ─────────────────────▶ ┘ ──Bearer Spotify token──▶ api.spotify.com/v1/*
 ```
 
-- **Server:** Python + FastMCP (`>=2.14,<3`), uvicorn on `127.0.0.1:8080` (reachable only via the tunnel).
+- **Server:** Python + FastMCP (`>=2.14,<3`), uvicorn on a unix socket from systemd on the VPS, or
+  on `127.0.0.1:8080` off the box. Either way it is reachable only through the tunnel.
 - **55 tools:** playback, queue, devices, search/lookup, playlists, library, follow, profile, top items,
   and the daily rotation (below).
 - **Regime auto-detect:** Spotify's 2026 dev-mode split (FULL vs RESTRICTED endpoint sets) is detected
@@ -64,7 +65,7 @@ Every endpoint was audited against the 2026 reference; the verified restricted s
 
 Full-access-only tools (`get_items_batch`, `artist_top_tracks`, `get_user_profile`, `browse`) return a
 clear "unavailable on restricted apps" message. The HTTP client logs `method/path/body/response` on any
-Spotify error (`journalctl --user -u spotify-mcp`), and `tests/` pins these request shapes per regime.
+Spotify error (in the service's journal), and `tests/` pins these request shapes per regime.
 
 ## Daily rotation (Closer by Candlelight Daily)
 
@@ -110,7 +111,11 @@ the profile flag is widely reported as dropped on write (community threads since
 and flags). `rotation_generate` therefore reports `public` as Spotify reads it back. To make a daily
 playlist private, do it in the Spotify app; or keep one app-private playlist and refill it.
 
-The sqlite file is the only copy of the history. Copy it now and then:
+The sqlite file is the only copy of the history. On the VPS it is
+`/var/lib/spotify-mcp/data/rotation.db`, private to the service user. Read it through the rotation
+tools, never from a shell: a database in WAL mode gets its `-wal` and `-shm` files from whoever opens
+it first, even to read, and the service then cannot write to them. Reset and delete snapshot it
+next to itself first. Off the box, copy it now and then:
 `.venv/bin/python -c "import sqlite3; sqlite3.connect('data/rotation.db').backup(sqlite3.connect('data/rotation.bak.db'))"`.
 
 ### Scheduled task
@@ -178,11 +183,13 @@ The server runs as the system user `spotify` from a root-owned release (`/opt/sp
 built by `uv sync --frozen --no-dev` on the VPS's `/usr/bin/python3`), listens on the unix socket
 `/run/spotify-mcp/server.sock`, and its units are the *system* units `spotify-mcp.socket`,
 `spotify-mcp.service` and `spotify-tunnel.service`, kept in `1201-assistant/systemd/system/`
-(`access-boundaries` design, step 1b). Secrets are systemd credentials. Deploy = merge to `main`,
-then `sudo svc-deploy spotify-mcp <40-hex commit hash>` inside an open window; back with
-`sudo svc-deploy rollback spotify-mcp`. A system Python change (Ubuntu 26.04 moved it to 3.14 on
-2026-10-19) empties the venv — redeploy; the current hash is refused, so it takes a new commit.
-Steps 3–4 above and "Day-to-day" below describe the pre-cutover `systemd --user` install.
+(`access-boundaries` design, step 1b). Secrets are systemd credentials. Deploy = push the commit
+to `main` (`git push origin HEAD:main`, no pull request), then
+`sudo -n svc-deploy spotify-mcp <40-hex commit hash>` inside an open window; back with
+`sudo -n svc-deploy rollback spotify-mcp`. Logs: `sudo -n svc-deploy logs spotify-mcp`. A system
+Python change (Ubuntu 26.04 moved it to 3.14 on 2026-10-19) empties the venv — redeploy; the
+current hash is refused, so it takes a new commit. Steps 2–4 above, "Day-to-day" below and the
+gpg parts of "Security notes" describe the pre-cutover `systemd --user` install.
 
 ## Day-to-day
 
@@ -207,10 +214,12 @@ All advertised OAuth URLs must be `https://mcp.example.com` — never `http`, `1
 
 ## Security notes
 
-- Secrets live only in `secrets.env.gpg` (asymmetric to your key) and are decrypted transiently into
-  the service env; nothing secret is written in plaintext, passed on argv, or printed. No `set -x` in
-  secret-touching scripts.
-- uvicorn binds `127.0.0.1` only; the public surface is the Cloudflare-fronted HTTPS tunnel.
+- On the VPS, secrets are encrypted systemd credentials that the server and the tunnel read as
+  files. Off the box they live only in `secrets.env.gpg` (asymmetric to your key) and are decrypted
+  transiently into the service env. Either way nothing secret is written in plaintext, passed on
+  argv, or printed. No `set -x` in secret-touching scripts.
+- uvicorn listens on a systemd-provided unix socket on the VPS, or `127.0.0.1` off the box, never
+  on a public interface; the public surface is the Cloudflare-fronted HTTPS tunnel.
 - The connector is gated by Spotify login + an optional `SPOTIFY_ALLOWED_USER_IDS` allowlist (lock it
   to your own Spotify user id after the first `me` call) + Spotify dev-mode's 5-user cap.
 

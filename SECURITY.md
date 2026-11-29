@@ -19,18 +19,26 @@ Reports are acknowledged on a best-effort basis; as a hobby project there is no 
 - **OAuth & tokens** — `src/spotify_mcp/server.py`, `src/spotify_mcp/auth.py`: connector auth via
   FastMCP `OAuthProxy`, the Spotify-user allowlist (`SPOTIFY_ALLOWED_USER_IDS`), and token-cache
   behaviour (cached by a hash of the token, short TTL).
-- **Secret handling** — `scripts/secrets.sh`, `scripts/set-secret.sh`, `scripts/cf-provision.sh`:
-  gpg decrypt-on-source, nothing secret on argv/stdout, no `set -x` in secret-touching scripts.
+- **Secret handling** — on the VPS, `src/spotify_mcp/settings.py` reads the systemd credentials from
+  `$CREDENTIALS_DIRECTORY` and `scripts/run-tunnel.sh` hands cloudflared its token as a file path.
+  Off the box, `scripts/secrets.sh`, `scripts/set-secret.sh` and `scripts/cf-provision.sh` decrypt
+  gpg on source. Either way nothing secret goes on argv or stdout, and no secret-touching script
+  uses `set -x`.
 - **Request building** — `src/spotify_mcp/client.py`: the SSRF guard on paginated `next` URLs and the
   Spotify-ID validation that blocks path traversal.
+- **Rotation store** — `src/spotify_mcp/rotation/store.py`: parameterized SQL only, and a database
+  file that is never world-readable.
 
 The repo ships a `security-reviewer` agent (`.claude/agents/security-reviewer.md`) that encodes these
 checks — you can re-run it against any change.
 
 ## Good to know
 
-- Secrets live only in a gpg-encrypted `secrets.env.gpg` (never committed) and your gitignored
-  `config.env`. No credentials are present in the git history.
-- The server binds `127.0.0.1` only; the public surface is solely the Cloudflare Tunnel (HTTPS).
+- On the VPS, secrets are encrypted systemd credentials (`LoadCredentialEncrypted=`, one explicit
+  name each), loaded only into the unit that needs them. Off the box they live in a gpg-encrypted
+  `secrets.env.gpg` (never committed). No credentials are present in the git history.
+- On the VPS, the server listens only on a unix socket that systemd hands it, and its unit denies
+  binding any port. Off the box it binds `127.0.0.1`. Either way the public surface is solely the
+  Cloudflare Tunnel (HTTPS).
 - The connector authenticates the **Spotify** identity, not a Claude account — access is gated by the
   Spotify login plus the optional user-id allowlist plus Spotify dev-mode's own allowlist.
