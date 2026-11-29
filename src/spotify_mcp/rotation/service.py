@@ -56,6 +56,9 @@ ENRICH_MAX = 100
 FIND_MAX = 50  # queries per find_tracks call
 FIND_CONCURRENCY = 4  # searches in flight at once, gentle on Spotify's rate limit
 FIND_TEXT_MAX = 200
+MARKET_RE = re.compile(r"^[A-Z]{2}$")
+ECHO_MAX = 100  # caller strings echoed back in a result or an error are cut to this
+QUARANTINE_SHARE_MAX = 4  # more than 1/4 of a list missing at once: report, quarantine nothing
 YEAR_MIN, YEAR_MAX = 1900, 2100
 DATE_TOKENS = re.compile(
     r"\{(date|dd|mm|yy|yyyy)(?::([^{}]+))?\}"
@@ -375,28 +378,44 @@ class RotationService:
         self, rotation: str, active: dict[str, Json]
     ) -> tuple[list[Json], list[str]]:
         """Active pool tracks missing from a dated list of this rotation still on Spotify: removed
-        in the app. A list holding unavailable items (no id) is skipped rather than guessed at, and
-        a track switched back on after a list was made is never taken out again for that list."""
+        in the app. Fails closed: a list is only checked when the items read add up to the total
+        Spotify reports and none is unavailable (no id), and when more than a quarter of its
+        recorded tracks look removed at once (a partial read, or a refill the store never
+        recorded), nothing is taken out and a note says so. A track switched back on after a list
+        was made is never taken out again for that list."""
         found: dict[str, Json] = {}
         notes: list[str] = []
         for run in self._store.live_runs(rotation):
+            name = run["playlist_name"]
             try:
+                total = ((await self._client.get_playlist(run["playlist_id"])) or {}).get("tracks")
                 items = await self._all_playlist_items(run["playlist_id"])
             except ToolError as exc:
-                notes.append(f"{run['playlist_name']}: not read ({exc})")
+                notes.append(f"{name}: not read ({exc})")
                 continue
             ids = [(i.get("item") or {}).get("id") for i in items]
+            if total is None or len(ids) != total:
+                notes.append(f"{name}: read {len(ids)} of {total} items, not checked")
+                continue
             if None in ids:
-                notes.append(f"{run['playlist_name']}: holds unavailable items, not checked")
+                notes.append(f"{name}: holds unavailable items, not checked")
                 continue
             present = set(ids)
-            for t in self._store.run_tracks(rotation, run["run_date"]):
+            recorded = self._store.run_tracks(rotation, run["run_date"])
+            missing = [t for t in recorded if t["track_id"] not in present]
+            if len(missing) * QUARANTINE_SHARE_MAX > len(recorded):
+                notes.append(
+                    f"{name}: {len(missing)} of {len(recorded)} songs missing, more than a quarter "
+                    "at once, so none was quarantined: check the list"
+                )
+                continue
+            for t in missing:
                 tid = t["track_id"]
-                if tid in present or tid not in active or tid in found:
+                if tid not in active or tid in found:
                     continue
                 if self._store.reactivated_since(rotation, tid, run["created_at"]):
                     continue
-                found[tid] = {"run_date": run["run_date"], "playlist_name": run["playlist_name"]}
+                found[tid] = {"run_date": run["run_date"], "playlist_name": name}
         return [{"track_id": k, **v} for k, v in found.items()], notes
 
     async def _quarantine(
@@ -711,9 +730,12 @@ class RotationService:
         for q in queries:
             if not isinstance(q, dict) or not q.get("title") or not q.get("artist"):
                 raise ToolError("each query needs title and artist")
-            title = self._text(str(q["title"]).replace('"', " "), "title", FIND_TEXT_MAX)
-            artist = self._text(str(q["artist"]).replace('"', " "), "artist", FIND_TEXT_MAX)
+            # quotes and backslashes are search syntax: a title may not reshape the query
+            title = self._text(re.sub(r'["\\]', " ", str(q["title"])), "title", FIND_TEXT_MAX)
+            artist = self._text(re.sub(r'["\\]', " ", str(q["artist"])), "artist", FIND_TEXT_MAX)
             wanted.append((title, artist))
+        if market and not MARKET_RE.match(market):
+            raise ToolError("market must be a two-letter country code such as 'PT'")
         cfg = self._cfg(rotation) if rotation else None
         market = market or (cfg["market"] if cfg else None)
         gate = asyncio.Semaphore(FIND_CONCURRENCY)
@@ -862,7 +884,9 @@ class RotationService:
             tid = parse_id(str(p["uri"]))
             row = by_id.get(tid)
             if row is None:
-                raise ToolError(f"pinned {p['uri']} is not an active track of this pool")
+                raise ToolError(
+                    f"pinned {str(p['uri'])[:ECHO_MAX]} is not an active track of this pool"
+                )
             if tid in held:
                 raise ToolError(f"{row['title']} is pinned and held back ({held[tid]})")
             last = row["last_played"]
@@ -929,7 +953,7 @@ class RotationService:
             if tid in by_id:
                 held[tid] = "excluded for this run"
             elif self._store.pool_track(rotation, tid) is None:
-                exclude_unknown.append(uri)
+                exclude_unknown.append(str(uri)[:ECHO_MAX])
         if cfg["exclusive"]:
             live = self._live_index(rotation)
             for r in pool:
@@ -1515,6 +1539,14 @@ class RotationService:
                 changes["quarantine_playlist_id"] = await self._owned_playlist_id(
                     changes["quarantine_playlist_id"], "quarantine_playlist_id"
                 )
+            for key in ("quarantine_playlist_id", "pool_playlist_id"):
+                pid = changes.get(key)
+                if pid and self._store.is_run_playlist(pid):
+                    raise ToolError(f"{key} is a dated rotation list; name a playlist of its own")
+            q_pid = changes.get("quarantine_playlist_id", cfg["quarantine_playlist_id"])
+            p_pid = changes.get("pool_playlist_id", cfg["pool_playlist_id"])
+            if q_pid and q_pid == p_pid:
+                raise ToolError("quarantine_playlist_id and pool_playlist_id must differ")
             if "exclusive" in changes and not isinstance(changes["exclusive"], bool):
                 raise ToolError("exclusive must be true or false")
             if "lookahead_margin" in changes and changes["lookahead_margin"] < 0:

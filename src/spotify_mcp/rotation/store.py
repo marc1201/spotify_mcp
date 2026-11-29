@@ -462,6 +462,13 @@ class Store:
         ).fetchall()
         return [self._run_row(r) for r in rows]
 
+    def is_run_playlist(self, playlist_id: str) -> bool:
+        """Whether a playlist is (or was) the dated list of any rotation's run."""
+        r = self._db.execute(
+            "SELECT 1 FROM daily_runs WHERE playlist_id=? LIMIT 1", (playlist_id,)
+        ).fetchone()
+        return r is not None
+
     def live_runs(self, rotation_id: str) -> list[Row]:
         """This rotation's runs whose playlist is still on Spotify, oldest first."""
         rows = self._db.execute(

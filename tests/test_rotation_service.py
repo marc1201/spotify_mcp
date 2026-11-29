@@ -157,6 +157,7 @@ class FakeClient:
             "name": p["name"],
             "owner_id": p["owner_id"],
             "public": p.get("public"),
+            "tracks": len(p["items"]) + p.get("hidden", 0),  # hidden: items a read leaves out
         }
 
     async def unfollow_playlist(self, playlist_id):
@@ -947,6 +948,33 @@ def test_songs_removed_in_the_app_are_quarantined_before_the_next_pick(svc):
     listed["items"].append({"name": "Unavailable", "id": None, "uri": None, "artists": []})
     nxt = run(service.generate("candlelight", dry_run=True))
     assert any("unavailable items" in n for n in nxt["quarantine_notes"])
+    listed["items"].pop()
+
+    # fail closed: a short read, or more than a quarter of a list missing at once, takes nothing out
+    d3 = run(service.generate("candlelight"))
+    third = client.playlists[d3["playlist_id"]]
+    third["hidden"] = 1  # Spotify reports one more item than the read returns
+    third["items"] = third["items"][:-1]
+    nxt = run(
+        service.generate(
+            "candlelight", (clock.day + dt.timedelta(days=1)).isoformat(), dry_run=True
+        )
+    )
+    assert any("read 23 of 24 items, not checked" in n for n in nxt["quarantine_notes"])
+    third["hidden"] = 0
+    third["items"] = third["items"][:12]
+    nxt = run(
+        service.generate(
+            "candlelight", (clock.day + dt.timedelta(days=1)).isoformat(), dry_run=True
+        )
+    )
+    assert any("12 of 24 songs missing" in n for n in nxt["quarantine_notes"])
+    assert not [h for h in nxt["held_back"] if h["reason"].endswith("quarantined")]
+
+    with pytest.raises(ToolError, match="must differ"):
+        run(service.config("candlelight", pool_playlist_id="quar"))
+    with pytest.raises(ToolError, match="dated rotation list"):
+        run(service.config("candlelight", pool_playlist_id=d3["playlist_id"]))
 
 
 def test_new_songs_per_run_and_the_pool_playlist(svc):
@@ -1041,3 +1069,7 @@ def test_find_tracks_resolves_many_songs_in_one_call(svc):
         run(service.find_tracks([{"title": "a", "artist": "b"}] * 51))
     with pytest.raises(ToolError, match="title and artist"):
         run(service.find_tracks([{"title": "a"}]))
+    with pytest.raises(ToolError, match="market"):
+        run(service.find_tracks([{"title": "a", "artist": "b"}], market="pt;x"))
+    run(service.find_tracks([{"title": 'Be\\yond"', "artist": "Leon"}]))
+    assert client.names("search")[-1][1] == 'track:"Be yond" artist:"Leon"'  # syntax stripped
