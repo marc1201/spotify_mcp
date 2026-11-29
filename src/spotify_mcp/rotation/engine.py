@@ -7,7 +7,8 @@ out of the database; and position rules ("slot 1 must be Sade") reserve their tr
 it in the final order.
 
 A pool track is a dict: id, artist (primary artist), move (1-4), src_pos (order inside its
-movement), count (effective play count), last (date of its last daily playlist, or None), active.
+movement), count (effective play count), last (date of its last daily playlist, or None), active,
+and optionally year (release year) and lang (language code) for the per-list caps.
 Nothing here mutates the pool; the caller persists the result.
 
 Gap = days since the track's last daily playlist (never played counts as rested). Buckets:
@@ -36,7 +37,7 @@ NEVER_PLAYED = 10**6  # larger than any real gap
 class Selection(NamedTuple):
     tracks: list[Track]  # in playing order
     movements: dict[str, int]  # track id -> movement it plays in (differs from its own if borrowed)
-    report: dict[str, int]  # R2_gap_3_4, R3_gap_3_5, R4_rested, artist_max
+    report: dict[str, Any]  # R2_gap_3_4, R3_gap_3_5, R4_rested, artist_max, languages, vintage
     relaxations: list[str]
     pinned: dict[int, str]  # final 1-based position -> track id placed there by a position rule
 
@@ -74,7 +75,10 @@ def select(
     period_days (default 1: gaps count in days; 7: in weeks), cap_3_4, cap_3_5, min_fresh,
     artist_cap, lookahead_margin, and movement_ids (default 1..movements): the movements this list
     plays, in order; a track from any other movement is not eligible (a weekend without the
-    energetic tier). `rng` must be seeded by the caller with the rotation
+    energetic tier). Optional caps per list: vintage_before + vintage_max (at most that many
+    tracks released before that year) and lang_max ({language: most tracks}); tracks with no year
+    or language are not counted. When the caps alone would leave the list short, they are relaxed
+    for the missing slots and logged. `rng` must be seeded by the caller with the rotation
     and the date so that a dry run and the real run agree. Each position rule is a dict
     {position: 1-based slot, artist: primary artist, movements?: the movements its track may come
     from (default: the slot's own), track_id?: that exact track instead of the artist's least
@@ -87,6 +91,8 @@ def select(
     period = cfg.get("period_days", 1)
     cap_34, cap_345, min_fresh = cfg["cap_3_4"], cfg["cap_3_5"], cfg["min_fresh"]
     artist_cap, margin = cfg["artist_cap"], cfg["lookahead_margin"]
+    vintage_before, vintage_max = cfg.get("vintage_before"), cfg.get("vintage_max") or 0
+    lang_max: dict[str, int] = cfg.get("lang_max") or {}
 
     def bucket(s: Track) -> str:
         return bucket_of(gap_of(s, today, period))
@@ -105,12 +111,21 @@ def select(
     per_move: Counter[int] = Counter()
     per_artist: Counter[str] = Counter()
     per_bucket: Counter[str] = Counter()
+    per_lang: Counter[str] = Counter()
+    vintage = 0
     used_supply = 0
     relaxations: list[str] = []
 
-    def ok(s: Track, relax_move: bool = False, protect: bool = True) -> bool:
+    def old(s: Track) -> bool:
+        return bool(vintage_before and s.get("year") and s["year"] < vintage_before)
+
+    def ok(s: Track, relax_move: bool = False, protect: bool = True, caps: bool = True) -> bool:
         b = bucket(s)
         if s["id"] in slot or per_artist[s["artist"]] >= artist_cap:
+            return False
+        if caps and old(s) and vintage >= vintage_max:
+            return False
+        if caps and s.get("lang") in lang_max and per_lang[s["lang"]] >= lang_max[s["lang"]]:
             return False
         if not relax_move and per_move[s["move"]] >= per_movement:
             return False
@@ -125,12 +140,15 @@ def select(
         return True
 
     def add(s: Track, move: int | None = None) -> None:
-        nonlocal used_supply
+        nonlocal used_supply, vintage
         chosen.append(s)
         slot[s["id"]] = move or s["move"]
         per_move[slot[s["id"]]] += 1
         per_artist[s["artist"]] += 1
         per_bucket[bucket(s)] += 1
+        if s.get("lang"):
+            per_lang[s["lang"]] += 1
+        vintage += old(s)
         if bucket(s) in ("C7", "F"):
             used_supply += 1
 
@@ -215,6 +233,21 @@ def select(
                     break
                 add(c, move=m)
                 relaxations.append(f"movement {m} borrowed {c['id']}")
+    if len(chosen) < size and (vintage_before or lang_max):  # 8. the per-list caps, last
+        for m in sorted(moves, key=lambda m: per_move[m]):
+            while per_move[m] < per_movement and len(chosen) < size:
+                c = next(
+                    (
+                        s
+                        for s in sorted(elig, key=key)
+                        if ok(s, relax_move=True, protect=False, caps=False)
+                    ),
+                    None,
+                )
+                if c is None:
+                    break
+                add(c, move=m)
+                relaxations.append(f"caps relaxed for {c['id']}")
     if per_bucket["F"] < min_fresh:
         relaxations.append(f"R4 only {per_bucket['F']} rested")
     if len(chosen) < size:
@@ -224,6 +257,8 @@ def select(
         "R3_gap_3_5": per_bucket["A"] + per_bucket["B"],
         "R4_rested": per_bucket["F"],
         "artist_max": max(per_artist.values(), default=0),
+        "languages": dict(sorted(per_lang.items())),
+        "vintage": vintage,
     }
     ordered = order(chosen, slot, pins, moves)
     pinned = {i + 1: s["id"] for i, s in enumerate(ordered) if s["id"] in pins}

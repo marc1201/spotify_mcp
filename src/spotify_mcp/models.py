@@ -50,6 +50,7 @@ def track(t: Json | None) -> Json | None:
         "uri": t.get("uri"),
         "artists": _names(t.get("artists")),
         "album": (t.get("album") or {}).get("name"),
+        "release_date": (t.get("album") or {}).get("release_date"),
         "duration_ms": t.get("duration_ms"),
     }
     if t.get("explicit") is not None:

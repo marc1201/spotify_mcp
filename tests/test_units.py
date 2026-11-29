@@ -255,3 +255,9 @@ def test_replace_playlist_items_request_shape_by_regime():
         }
     with pytest.raises(Exception, match="at most 100"):
         asyncio.run(client.replace_playlist_items("PL", ["spotify:track:abc"] * 101))
+
+
+def test_track_keeps_the_album_release_date():
+    t = models.track({"name": "x", "album": {"name": "A", "release_date": "1984-07-16"}})
+    assert t["release_date"] == "1984-07-16"
+    assert models.track({"name": "x"})["release_date"] is None

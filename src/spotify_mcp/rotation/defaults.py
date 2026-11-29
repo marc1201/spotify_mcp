@@ -43,6 +43,12 @@ BASE: dict[str, Any] = {
     # A playlist kept in step with the active pool: a song added or switched on is added to it,
     # one switched off or quarantined is removed. None: no pool playlist.
     "pool_playlist_id": None,
+    # Caps per list: at most vintage_max tracks released before vintage_before (None: no cap),
+    # and at most lang_max_pct percent per language ({"fr": 30}); tracks with no year or language
+    # are not counted. Relaxed (and logged) only when they alone would leave the list short.
+    "vintage_before": None,
+    "vintage_max": 1,
+    "lang_max_pct": {},
 }
 
 CANDLELIGHT_TASTE_BRIEF = """\
@@ -96,4 +102,7 @@ EDITABLE: tuple[str, ...] = (
     "quarantine_playlist_id",
     "new_songs_per_run",
     "pool_playlist_id",
+    "vintage_before",
+    "vintage_max",
+    "lang_max_pct",
 )

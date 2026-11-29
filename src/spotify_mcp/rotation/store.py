@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS pool (
     count_offset INTEGER NOT NULL DEFAULT 0,
     note TEXT,
     title_key TEXT NOT NULL,             -- normalized 'title|primary artist' for dedup
+    release_year INTEGER,                -- album release year; 0 = looked up, unknown; NULL = not yet
+    lang TEXT,                           -- ISO 639-1 language of the lyrics, set by Claude
     PRIMARY KEY (rotation_id, track_id)
 );
 CREATE INDEX IF NOT EXISTS pool_by_key ON pool (rotation_id, title_key);
@@ -120,6 +122,18 @@ class Store:
             os.chmod(path, file_mode(path))
             self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
+        self._migrate()
+
+    # Columns added after the first release: CREATE TABLE IF NOT EXISTS leaves an existing table
+    # as it is, so they are added here. Constant identifiers only (DDL takes no parameters).
+    _ADDED_COLUMNS = (("pool", "release_year", "INTEGER"), ("pool", "lang", "TEXT"))
+
+    def _migrate(self) -> None:
+        for table, column, kind in self._ADDED_COLUMNS:
+            have = {r["name"] for r in self._db.execute(f"PRAGMA table_info({table})")}
+            if column not in have:
+                with self._db:
+                    self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
     def snapshot(self, label: str) -> str | None:
         """Copy the whole database next to itself (rotation.<utc stamp>.<label>.bak.db) before a
@@ -198,12 +212,14 @@ class Store:
             row.get("count_offset", 0),
             row.get("note"),
             row["title_key"],
+            row.get("release_year"),
+            row.get("lang"),
         )
 
     _POOL_INSERT = (
         "INSERT INTO pool (rotation_id, track_id, uri, title, artists, primary_artist, isrc, "
         "duration_ms, movement, src_position, source, added_on, debut_on, active, count_offset, "
-        "note, title_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        "note, title_key, release_year, lang) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
     )
     _EVENT_INSERT = (
         "INSERT INTO pool_events (rotation_id, track_id, event, at, actor, reason) "
@@ -236,8 +252,13 @@ class Store:
         return cleared
 
     def update_pool_track(self, rotation_id: str, track_id: str, changes: Row) -> None:
-        """Change a track's movement and/or note."""
-        sets = {"movement": "movement=?", "note": "note=?"}
+        """Change a track's movement, note, language and/or release year."""
+        sets = {
+            "movement": "movement=?",
+            "note": "note=?",
+            "lang": "lang=?",
+            "release_year": "release_year=?",
+        }
         unknown = set(changes) - set(sets)
         if unknown:
             raise ValueError(f"not updatable: {sorted(unknown)}")
@@ -304,6 +325,15 @@ class Store:
             self._db.execute(
                 self._EVENT_INSERT, (rotation_id, track_id, event, _now(), actor, reason)
             )
+
+    def missing_years(self, rotation_id: str, limit: int) -> list[Row]:
+        """Pool rows whose release year was never looked up, oldest additions first."""
+        rows = self._db.execute(
+            "SELECT * FROM pool WHERE rotation_id=? AND release_year IS NULL "
+            "ORDER BY added_on, track_id LIMIT ?",
+            (rotation_id, limit),
+        ).fetchall()
+        return [self._pool_row(r) for r in rows]
 
     def new_songs_on(self, rotation_id: str, day: str) -> int:
         return self._db.execute(

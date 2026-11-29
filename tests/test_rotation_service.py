@@ -239,6 +239,9 @@ def test_norm_key_and_engine_config():
         "min_fresh": 5,
         "artist_cap": 3,
         "lookahead_margin": 1,
+        "vintage_before": None,
+        "vintage_max": 1,
+        "lang_max": {},
     }
 
 
@@ -959,3 +962,43 @@ def test_new_songs_per_run_and_the_pool_playlist(svc):
     assert listed() == ["spotify:track:t962", "spotify:track:t960"]  # back once, never twice
     run(service.config("candlelight", pool_playlist_id=""))
     assert "pool_playlist" not in run(service.pool_set_active("candlelight", "t960", False))
+
+
+def test_languages_years_and_their_caps(svc):
+    service, client, _ = svc
+    st = run(service.status("candlelight"))
+    assert st["languages"] == {"?": 143} and st["release_years_missing"] == 0  # seeded: looked up
+    pool = run(service.pool_list("candlelight", sort="movement"))
+    french = [p["uri"] for p in pool[::4]]
+    tagged = run(service.pool_set_lang("candlelight", [*french, "t999"], "FR"))
+    assert tagged == {"lang": "fr", "changed": len(french), "not_in_pool": ["t999"]}
+    run(service.pool_set_lang("candlelight", [p["uri"] for p in pool[1::4]], "en"))
+    assert run(service.status("candlelight"))["languages"]["fr"] == len(french)
+    with pytest.raises(ToolError, match="ISO 639-1"):
+        run(service.pool_set_lang("candlelight", french, "french"))
+
+    with pytest.raises(ToolError, match="lang_max_pct"):
+        run(service.config("candlelight", lang_max_pct={"fr": 0}))
+    with pytest.raises(ToolError, match="vintage_before"):
+        run(service.config("candlelight", vintage_before=1800))
+    run(service.config("candlelight", lang_max_pct={"fr": 25}, vintage_before=1970))
+    res = run(service.generate("candlelight", dry_run=True))
+    report = res["rule_report"]
+    assert report["languages"].get("fr", 0) <= 6  # 25% of 24
+    assert report["vintage"] == {"before": 1970, "value": 0, "max": 1}  # no years known yet
+
+    store = service._store  # a pool from before years were stored: enrich looks them up
+    for p in pool[:3]:
+        tid = p["uri"].split(":")[-1]
+        store.update_pool_track("candlelight", tid, {"release_year": None})
+        client.catalog[tid]["release_date"] = "1968-05-01"
+    assert run(service.status("candlelight"))["release_years_missing"] == 3
+    out = run(service.pool_enrich("candlelight", limit=2))
+    assert out == {"filled": 2, "unknown": 0, "not_found": [], "left": 1}
+    assert run(service.pool_enrich("candlelight"))["left"] == 0
+    res = run(service.generate("candlelight", dry_run=True))
+    assert res["rule_report"]["vintage"]["value"] <= 1
+
+    added = run(service.pool_add("candlelight", "t960", 3, "fits", lang="en"))
+    assert added["lang"] == "en" and added["release_year"] == 0  # the fake has no release date
+    assert run(service.pool_update("candlelight", "t960", lang=""))["changed"] == ["lang"]

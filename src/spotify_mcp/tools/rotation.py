@@ -16,7 +16,8 @@ def register(mcp: FastMCP) -> None:
         how many new songs are still due today (new_songs_due, with new_song_due true when it is
         above 0, new_song_reason, days_since_last_new), play-count
         min/max/spread, tracks per artist and artists_at_cap (skip those when picking a new song),
-        the last run's relaxations, and the taste_brief to pick new songs by."""
+        languages of the active pool ('?' = not set), release_years_missing, the last run's
+        relaxations, and the taste_brief to pick new songs by."""
         return await get_service().status(rotation, date)
 
     @mcp.tool
@@ -38,15 +39,24 @@ def register(mcp: FastMCP) -> None:
         debut: bool = True,
         allow_owned: bool = False,
         actor: str = "chat",
+        lang: str | None = None,
     ) -> dict:
         """Add a new song to the pool. movement 1-4 = first spark, drawing in, deep heat, afterglow;
         note = one line on why it fits. Refuses a track already in the pool or on any owned playlist
         (unless allow_owned) and names where it was found. debut=true puts it in today's playlist,
         or in the rotation's next run if it has none today; debut=false keeps it out of today's
         list and lets it join from the next day. It starts at the pool's lowest play count.
-        actor: who decided (e.g. scheduled-task)."""
+        lang: the language of the lyrics as an ISO 639-1 code ('en', 'fr'), for lang_max_pct; the
+        release year is stored from Spotify. actor: who decided (e.g. scheduled-task)."""
         return await get_service().pool_add(
-            rotation, uri, movement, note, debut=debut, allow_owned=allow_owned, actor=actor
+            rotation,
+            uri,
+            movement,
+            note,
+            debut=debut,
+            allow_owned=allow_owned,
+            actor=actor,
+            lang=lang,
         )
 
     @mcp.tool
@@ -104,6 +114,7 @@ def register(mcp: FastMCP) -> None:
         rotation: str = "candlelight",
         reset: bool = False,
         confirm: str = "",
+        lang: str | None = None,
     ) -> dict:
         """Import the tracks of the given playlists (in volume order, Vol I first), spreading the
         movements evenly over each playlist (24 -> 6/6/6/6, 69 -> 18/17/17/17; one movement ->
@@ -111,8 +122,11 @@ def register(mcp: FastMCP) -> None:
         "<rotation> {date}", empty taste brief); tune it with rotation_config afterwards.
         Re-running skips tracks already in the pool. reset=true wipes the pool and the run
         history first and needs confirm=<rotation name>; the config stays, a snapshot of the
-        database is taken, and playlists on Spotify are not touched."""
-        return await get_service().seed(rotation, playlist_ids, reset=reset, confirm=confirm)
+        database is taken, and playlists on Spotify are not touched. lang (ISO 639-1, e.g. 'de')
+        marks every imported track with that language; release years are stored from Spotify."""
+        return await get_service().seed(
+            rotation, playlist_ids, reset=reset, confirm=confirm, lang=lang
+        )
 
     @mcp.tool
     async def rotation_pool_update(
@@ -121,11 +135,28 @@ def register(mcp: FastMCP) -> None:
         movement: int | None = None,
         note: str | None = None,
         actor: str = "chat",
+        lang: str | None = None,
     ) -> dict:
-        """Change a pool track's movement and/or note. Other fields stay."""
+        """Change a pool track's movement, note and/or language (ISO 639-1; '' = unknown).
+        Other fields stay."""
         return await get_service().pool_update(
-            rotation, uri, movement=movement, note=note, actor=actor
+            rotation, uri, movement=movement, note=note, actor=actor, lang=lang
         )
+
+    @mcp.tool
+    async def rotation_pool_set_lang(
+        uris: list[str], lang: str, rotation: str = "candlelight", actor: str = "chat"
+    ) -> dict:
+        """Set the language of up to 100 pool tracks at once: an ISO 639-1 code ('en', 'fr'), or
+        '' for unknown. Used by lang_max_pct and counted in rotation_status's languages."""
+        return await get_service().pool_set_lang(rotation, uris, lang, actor=actor)
+
+    @mcp.tool
+    async def rotation_pool_enrich(rotation: str = "candlelight", limit: int = 50) -> dict:
+        """Look up the release year of up to `limit` (max 100) pool tracks that have none yet,
+        one Spotify call each. Returns filled, unknown, not_found and how many are left; call it
+        again until left is 0. Needed once for pools seeded before years were stored."""
+        return await get_service().pool_enrich(rotation, limit=limit)
 
     @mcp.tool(annotations={"destructiveHint": True})
     async def rotation_delete(rotation: str, confirm: str = "") -> dict:
@@ -156,6 +187,9 @@ def register(mcp: FastMCP) -> None:
         quarantine_playlist_id: str | None = None,
         new_songs_per_run: int | None = None,
         pool_playlist_id: str | None = None,
+        vintage_before: int | None = None,
+        vintage_max: int | None = None,
+        lang_max_pct: dict[str, int] | None = None,
     ) -> dict:
         """Read the rotation's config, or change the given fields (the rest stay).
         Shape: track_count (max 100), movements and per_movement (movements x per_movement =
@@ -176,8 +210,11 @@ def register(mcp: FastMCP) -> None:
         switched off in the pool and added to that playlist (a dry run only reports it).
         new_songs_per_run: how many new songs a due day takes (1-10). pool_playlist_id (one of
         your playlists; "" turns it off): kept in step with the active pool, songs added or
-        switched on are added, songs switched off or quarantined are removed.
-        Changes apply from the next run."""
+        switched on are added, songs switched off or quarantined are removed. Caps per list:
+        at most vintage_max tracks released before the year vintage_before (0 clears), and
+        lang_max_pct, e.g. {"fr": 30, "en": 70}, at most that share per language ({} clears);
+        tracks with no year or language are not counted, and the caps are relaxed (logged) only
+        when they alone would leave the list short. Changes apply from the next run."""
         return await get_service().config(
             rotation,
             taste_brief=taste_brief,
@@ -199,4 +236,7 @@ def register(mcp: FastMCP) -> None:
             quarantine_playlist_id=quarantine_playlist_id,
             new_songs_per_run=new_songs_per_run,
             pool_playlist_id=pool_playlist_id,
+            vintage_before=vintage_before,
+            vintage_max=vintage_max,
+            lang_max_pct=lang_max_pct,
         )

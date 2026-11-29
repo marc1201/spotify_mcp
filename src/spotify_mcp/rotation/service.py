@@ -51,10 +51,19 @@ NEW_SONG_EVERY_DAYS_MAX = 366
 POOL_FLOOR_MAX = 5000
 NEW_SONGS_MAX = 10
 ROTATION_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+LANG_RE = re.compile(r"^[a-z]{2}$")  # ISO 639-1
+ENRICH_MAX = 100
+YEAR_MIN, YEAR_MAX = 1900, 2100
 DATE_TOKENS = re.compile(
     r"\{(date|dd|mm|yy|yyyy)(?::([^{}]+))?\}"
 )  # {date}, {dd}.{mm}., {date:%d.%m.}
 TOKEN_FORMAT = {"dd": "%d", "mm": "%m", "yy": "%y", "yyyy": "%Y"}
+
+
+def release_year(release_date: str | None) -> int:
+    """The year of an album release date ('1985-07-16', '1985-07' or '1985'); 0 when unknown."""
+    head = (release_date or "")[:4]
+    return int(head) if head.isdigit() else 0
 
 
 def norm_key(title: str, artist: str) -> str:
@@ -96,6 +105,9 @@ def engine_config(cfg: Json, day: dt.date | None = None) -> dict[str, Any]:
         "min_fresh": -(-cfg["min_fresh_pct"] * n // 100),
         "artist_cap": cfg["artist_cap"],
         "lookahead_margin": cfg["lookahead_margin"],
+        "vintage_before": cfg["vintage_before"],
+        "vintage_max": cfg["vintage_max"],
+        "lang_max": {k: v * n // 100 for k, v in (cfg["lang_max_pct"] or {}).items()},
         **extra,
     }
 
@@ -170,6 +182,14 @@ class RotationService:
         if not ACTOR_RE.match(actor or ""):
             raise ToolError("actor must be 1-32 characters of a-z, 0-9, '-' or '_'")
         return actor
+
+    @staticmethod
+    def _lang(value: str | None) -> str | None:
+        """An ISO 639-1 code ('en', 'fr'), lowercased; '' or None means unknown."""
+        v = (value or "").strip().lower()
+        if v and not LANG_RE.match(v):
+            raise ToolError(f"lang must be a two-letter ISO 639-1 code such as 'en', got {value!r}")
+        return v or None
 
     @staticmethod
     def _text(value: str | None, what: str, limit: int) -> str:
@@ -310,6 +330,8 @@ class RotationService:
             "count": row["play_count"],
             "last": dt.date.fromisoformat(last) if last else None,
             "active": row["active"],
+            "year": row.get("release_year") or None,
+            "lang": row.get("lang"),
         }
 
     async def _all_playlist_items(self, playlist_id: str) -> list[Json]:
@@ -632,6 +654,8 @@ class RotationService:
                 "spread": max(counts, default=0) - min(counts, default=0),
             },
             "artists_at_cap": sorted(a for a, n in per_artist.items() if n >= cap),
+            "languages": dict(Counter(r["lang"] or "?" for r in active).most_common()),
+            "release_years_missing": sum(1 for r in active if r["release_year"] is None),
             "tracks_per_artist": dict(per_artist.most_common()),
             "last_relaxations": last_run["relaxations"] if last_run else [],
             "taste_brief": cfg["taste_brief"],
@@ -666,10 +690,12 @@ class RotationService:
         debut: bool = True,
         allow_owned: bool = False,
         actor: str = "chat",
+        lang: str | None = None,
     ) -> Json:
         async with self._lock(rotation):
             cfg = self._cfg(rotation)
             actor = self._actor(actor)
+            lang = self._lang(lang)
             if not 1 <= movement <= cfg["movements"]:
                 raise ToolError(f"movement must be between 1 and {cfg['movements']}")
             note = self._text(note, "note", NOTE_MAX)
@@ -720,6 +746,8 @@ class RotationService:
                 "count_offset": min((r["play_count"] for r in active), default=0),
                 "note": note,
                 "title_key": norm_key(track["name"], artists[0]),
+                "release_year": release_year(track.get("release_date")),
+                "lang": lang,
             }
             self._store.add_pool_track(rotation, row)
             self._store.add_event(rotation, track["id"], "added", actor, note)
@@ -884,6 +912,14 @@ class RotationService:
         }
         if skip:
             report["skipped_movements"] = skip
+        if cfg["lang_max_pct"]:
+            report["languages"] = sel.report["languages"]
+        if cfg["vintage_before"]:
+            report["vintage"] = {
+                "before": cfg["vintage_before"],
+                "value": sel.report["vintage"],
+                "max": cfg["vintage_max"],
+            }
         if rules:
             by_pos = {t["position"]: t for t in tracks}
             report["position_rules"] = []
@@ -1120,9 +1156,11 @@ class RotationService:
         actor: str = "chat",
         reset: bool = False,
         confirm: str = "",
+        lang: str | None = None,
     ) -> Json:
         async with self._lock(rotation):
             actor = self._actor(actor)
+            lang = self._lang(lang)
             if not ROTATION_RE.match(rotation):
                 raise ToolError("rotation must be 1-32 characters of a-z, 0-9, '-' or '_'")
             if not playlist_ids:
@@ -1205,6 +1243,8 @@ class RotationService:
                             "count_offset": offset,
                             "note": None,
                             "title_key": key,
+                            "release_year": release_year(t.get("release_date")),
+                            "lang": lang,
                         }
                     )
                     events.append((t["id"], "added", actor, f"seeded from {source}"))
@@ -1233,6 +1273,7 @@ class RotationService:
         movement: int | None = None,
         note: str | None = None,
         actor: str = "chat",
+        lang: str | None = None,
     ) -> Json:
         async with self._lock(rotation):
             cfg = self._cfg(rotation)
@@ -1248,12 +1289,61 @@ class RotationService:
                 changes["movement"] = movement
             if note is not None:
                 changes["note"] = self._text(note, "note", NOTE_MAX) or None
+            if lang is not None:
+                changes["lang"] = self._lang(lang)
             if not changes:
                 return {**row, "changed": []}
             self._store.update_pool_track(rotation, tid, changes)
             what = ", ".join(f"{k}={v!r}" for k, v in changes.items())[:NOTE_MAX]
             self._store.add_event(rotation, tid, "updated", actor, what)
             return {**self._store.pool_track(rotation, tid), "changed": sorted(changes)}
+
+    @_boundary
+    async def pool_set_lang(
+        self, rotation: str, uris: list[str], lang: str, actor: str = "chat"
+    ) -> Json:
+        """Set the language of many pool tracks at once ('' marks them unknown)."""
+        async with self._lock(rotation):
+            self._cfg(rotation)
+            actor = self._actor(actor)
+            code = self._lang(lang)
+            if not uris or len(uris) > TRACK_COUNT_MAX:
+                raise ToolError(f"pass 1-{TRACK_COUNT_MAX} uris")
+            changed, not_in_pool = 0, []
+            for uri in uris:
+                tid = parse_id(uri)
+                row = self._store.pool_track(rotation, tid)
+                if row is None:
+                    not_in_pool.append(uri)
+                    continue
+                if row["lang"] != code:
+                    self._store.update_pool_track(rotation, tid, {"lang": code})
+                    self._store.add_event(rotation, tid, "updated", actor, f"lang={code!r}")
+                    changed += 1
+            return {"lang": code, "changed": changed, "not_in_pool": not_in_pool}
+
+    @_boundary
+    async def pool_enrich(self, rotation: str, limit: int = 50) -> Json:
+        """Look up the release year of up to `limit` pool tracks that have none yet."""
+        async with self._lock(rotation):
+            cfg = self._cfg(rotation)
+            limit = min(max(1, limit), ENRICH_MAX)
+            filled, unknown, not_found = 0, 0, []
+            for row in self._store.missing_years(rotation, limit):
+                try:
+                    track = await self._client.get_item("track", row["uri"], market=cfg["market"])
+                except ToolError as exc:
+                    if "404" not in str(exc):
+                        raise
+                    track = None
+                year = release_year((track or {}).get("release_date"))
+                if track is None:
+                    not_found.append(row["uri"])
+                self._store.update_pool_track(rotation, row["track_id"], {"release_year": year})
+                filled += year > 0
+                unknown += year == 0
+            left = len(self._store.missing_years(rotation, POOL_FLOOR_MAX))
+            return {"filled": filled, "unknown": unknown, "not_found": not_found, "left": left}
 
     @_boundary
     async def delete(self, rotation: str, confirm: str = "") -> Json:
@@ -1322,6 +1412,34 @@ class RotationService:
                 changes["pool_playlist_id"] = await self._owned_playlist_id(
                     changes["pool_playlist_id"], "pool_playlist_id"
                 )
+            if "vintage_before" in changes:
+                vb = changes["vintage_before"]
+                if vb == 0:
+                    changes["vintage_before"] = None
+                elif (
+                    isinstance(vb, bool)
+                    or not isinstance(vb, int)
+                    or not YEAR_MIN <= vb <= YEAR_MAX
+                ):
+                    raise ToolError(
+                        f"vintage_before must be a year {YEAR_MIN}-{YEAR_MAX}, or 0 to clear"
+                    )
+            vm = changes.get("vintage_max")
+            if vm is not None and (isinstance(vm, bool) or not isinstance(vm, int) or vm < 0):
+                raise ToolError("vintage_max must be 0 or more")
+            if "lang_max_pct" in changes:
+                lm = changes["lang_max_pct"]
+                if not isinstance(lm, dict) or not all(
+                    isinstance(k, str)
+                    and LANG_RE.match(k)
+                    and isinstance(v, int)
+                    and not isinstance(v, bool)
+                    and 1 <= v <= 100
+                    for k, v in lm.items()
+                ):
+                    raise ToolError(
+                        'lang_max_pct must map language codes to 1-100, e.g. {"fr": 30}; {} clears'
+                    )
             nsr = changes.get("new_songs_per_run")
             if nsr is not None and (
                 isinstance(nsr, bool) or not isinstance(nsr, int) or not 1 <= nsr <= NEW_SONGS_MAX

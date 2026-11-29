@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pytest
 
+from spotify_mcp.rotation import store as store_mod
 from spotify_mcp.rotation.store import Store
 
 
@@ -176,3 +177,20 @@ def test_database_mode_follows_the_directory(tmp_path):
     Store(str(shared / "rotation.db")).snapshot("t")
     modes = {p.name: stat.S_IMODE(p.stat().st_mode) for p in shared.iterdir() if p.suffix == ".db"}
     assert modes and set(modes.values()) == {0o660}
+
+
+def test_columns_added_later_are_migrated_into_an_old_database(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript(
+        store_mod.SCHEMA.replace("    release_year INTEGER,", "").replace("    lang TEXT,", "")
+    )
+    cols = {r[1] for r in old.execute("PRAGMA table_info(pool)")}
+    assert "lang" not in cols and "release_year" not in cols
+    old.close()
+    s = store_mod.Store(str(path))
+    cols = {r["name"] for r in s._db.execute("PRAGMA table_info(pool)")}
+    assert {"lang", "release_year"} <= cols
+    store_mod.Store(str(path))  # a second open finds them and changes nothing

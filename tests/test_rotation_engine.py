@@ -275,3 +275,21 @@ def test_movement_ids_leave_a_tier_out_and_keep_the_length():
     assert collections.Counter(sel.movements.values()) == {1: 8, 2: 8, 3: 8}
     played = [sel.movements[s["id"]] for s in sel.tracks]
     assert played == sorted(played) and sel.relaxations == []
+
+
+def test_vintage_and_language_caps_hold_and_relax_only_when_short():
+    pool = build_pool()
+    for i, s in enumerate(pool):
+        s["lang"] = "fr" if i % 3 == 0 else "en"
+        s["year"] = 1965 if i % 10 == 0 else 1995
+    cfg = {**CFG, "vintage_before": 1970, "vintage_max": 1, "lang_max": {"fr": 4}}
+    sel = engine.select(pool, dt.date(2026, 11, 1), random.Random(1), cfg)
+    assert len(sel.tracks) == 24 and sel.relaxations == []
+    assert sum(s["lang"] == "fr" for s in sel.tracks) <= 4 and sel.report["languages"]["fr"] <= 4
+    assert sum(s["year"] < 1970 for s in sel.tracks) <= 1 and sel.report["vintage"] <= 1
+
+    for s in pool:
+        s["lang"] = "fr"  # only French left: the cap would leave the list short
+    sel = engine.select(pool, dt.date(2026, 11, 1), random.Random(1), cfg)
+    assert len(sel.tracks) == 24
+    assert sum(r.startswith("caps relaxed") for r in sel.relaxations) == 20
