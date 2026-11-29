@@ -11,8 +11,10 @@ Claude Code, Opus 4.8) under human direction, not hand-typed by a person. The us
 **review it before you trust it** (especially the auth and secret-handling paths), and treat it as a
 personal, single-user tool rather than audited production software.
 
-It wasn't unchecked, though. The build ran behind explicit quality gates — all committed under
-`.claude/agents/`, so you can re-run them yourself:
+It wasn't unchecked, though. The build ran behind explicit quality gates. Their commands and the
+invariants they protect are in the `## Gates` section of `CLAUDE.md`. The reviewer agents that read
+it are now shared across the owner's projects; the versions used for the build are in this
+repository's history under `.claude/agents/`.
 
 - **`security-reviewer`** — audited secret hygiene (nothing secret on argv/stdout, the gpg idiom, no
   `set -x`) and OAuth/connector security (base_url/issuer correctness, pinned redirect URIs, PKCE,

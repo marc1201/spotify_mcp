@@ -29,8 +29,8 @@ Reports are acknowledged on a best-effort basis; as a hobby project there is no 
 - **Rotation store** — `src/spotify_mcp/rotation/store.py`: parameterized SQL only, and a database
   file that is never world-readable.
 
-The repo ships a `security-reviewer` agent (`.claude/agents/security-reviewer.md`) that encodes these
-checks — you can re-run it against any change.
+The invariants behind these checks are listed in the `## Gates` section of `CLAUDE.md`, and the
+owner's security reviewer checks every change against them.
 
 ## Good to know
 
