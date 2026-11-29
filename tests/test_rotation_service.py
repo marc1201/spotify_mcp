@@ -91,6 +91,7 @@ class FakeClient:
 
     async def create_playlist(self, name, public=False, collaborative=False, description=None):
         self.calls.append(("create_playlist", name, public, description))
+        await asyncio.sleep(0)  # a real network call yields here: concurrent runs can interleave
         if self.fail_next_create:
             self.fail_next_create = False
             raise ToolError("Spotify error 503: boom")
@@ -809,3 +810,33 @@ def test_exclude_and_pin_steer_one_run_without_touching_the_pool(svc):
         run(service.generate("candlelight", dry_run=True, pin=[{"position": 2, "uri": "t999"}]))
     with pytest.raises(ToolError, match="position must be"):
         run(service.generate("candlelight", dry_run=True, pin=[{"position": 25, "uri": sades[3]}]))
+
+
+def test_exclusive_rotations_never_share_a_live_song(svc):
+    service, client, _ = svc
+    run(service.seed("second", ["vol1", "vol2"]))  # the same songs as candlelight's vols 1-2
+    run(service.config("second", exclusive=True))
+
+    async def both():  # started at the same moment: the second must see the first's list
+        return await asyncio.gather(service.generate("candlelight"), service.generate("second"))
+
+    cand, sec = run(both())
+    cand_uris = {t["uri"] for t in cand["tracks"]}
+    assert len(sec["tracks"]) == 24 and not cand_uris & {t["uri"] for t in sec["tracks"]}
+    held = {h["uri"] for h in sec["held_back"]}
+    assert held and held <= cand_uris
+    assert {h["reason"] for h in sec["held_back"]} == {"on the candlelight list of 2026-10-19"}
+
+    second_pool = {p["uri"] for p in run(service.pool_list("second", active_only=False))}
+    outside = next(u for u in sorted(cand_uris) if u not in second_pool)
+    chk = run(service.library_check([outside], rotation="second"))["tracks"][0]
+    assert chk["on_live_lists"] == [
+        {"rotation": "candlelight", "date": "2026-10-19", "playlist_name": cand["playlist_name"]}
+    ]
+    with pytest.raises(ToolError, match="exclusive"):
+        run(service.pool_add("second", outside, 1, "fits", allow_owned=True))
+
+    service._store.mark_playlist_removed(
+        "candlelight", "2026-10-19"
+    )  # the list is gone: free again
+    assert run(service.generate("second", "2026-10-20", dry_run=True))["held_back"] == []

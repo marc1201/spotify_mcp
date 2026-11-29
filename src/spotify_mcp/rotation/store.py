@@ -426,6 +426,19 @@ class Store:
         ).fetchall()
         return [self._run_row(r) for r in rows]
 
+    def live_list_tracks(self, other_than: str) -> list[Row]:
+        """Every track on a dated list of another rotation whose playlist is still on Spotify."""
+        rows = self._db.execute(
+            "SELECT r.rotation_id, r.run_date, r.playlist_name, p.track_id, p.isrc, p.title_key "
+            "FROM daily_runs r "
+            "JOIN daily_tracks d ON d.rotation_id=r.rotation_id AND d.run_date=r.run_date "
+            "JOIN pool p ON p.rotation_id=d.rotation_id AND p.track_id=d.track_id "
+            "WHERE r.rotation_id<>? AND r.playlist_removed_at IS NULL "
+            "ORDER BY r.rotation_id, r.run_date",
+            (other_than,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def mark_playlist_removed(self, rotation_id: str, run_date: str) -> None:
         with self._db:
             self._db.execute(

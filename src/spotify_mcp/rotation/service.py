@@ -124,6 +124,9 @@ class RotationService:
         self._client = client
         self._now = now or dt.datetime.now  # injectable clock, for tests
         self._locks: dict[str, asyncio.Lock] = {}
+        # One generate at a time across rotations: a run then always sees every other rotation's
+        # finished list, which exclusivity depends on.
+        self._generate_lock = asyncio.Lock()
 
     # ---- helpers ------------------------------------------------------------
 
@@ -332,10 +335,40 @@ class RotationService:
         log.info("rotation: library index rebuilt, %d tracks", len(rows))
         return self._store.library_index_refreshed_at() or ""
 
-    def _check_track(self, rotation: str, track: Json) -> Json:
+    def _live_index(self, rotation: str) -> dict[str, list[Json]]:
+        """The songs on other rotations' dated lists still on Spotify, keyed by id, ISRC and
+        normalized title + artist, each with the lists it is on."""
+        idx: dict[str, list[Json]] = {}
+        for r in self._store.live_list_tracks(rotation):
+            where = {
+                "rotation": r["rotation_id"],
+                "date": r["run_date"],
+                "playlist_name": r["playlist_name"],
+            }
+            for k in self._live_keys(r["track_id"], r["isrc"], r["title_key"]):
+                if where not in idx.setdefault(k, []):
+                    idx[k].append(where)
+        return idx
+
+    @staticmethod
+    def _live_keys(track_id: str, isrc: str | None, key: str) -> list[str]:
+        return [f"id:{track_id}", f"key:{key}"] + ([f"isrc:{isrc}"] if isrc else [])
+
+    def _live_hits(
+        self, idx: dict[str, list[Json]], track_id: str, isrc: str | None, key: str
+    ) -> list[Json]:
+        out: list[Json] = []
+        for k in self._live_keys(track_id, isrc, key):
+            out.extend(w for w in idx.get(k, []) if w not in out)
+        return out
+
+    def _check_track(
+        self, rotation: str, track: Json, live: dict[str, list[Json]] | None = None
+    ) -> Json:
         artists = track.get("artists") or ["Unknown"]
         key = norm_key(track["name"], artists[0])
         hit = self._store.pool_match(rotation, track["id"], track.get("isrc"), key)
+        live = self._live_index(rotation) if live is None else live
         return {
             "uri": track.get("uri"),
             "title": track.get("name"),
@@ -352,6 +385,7 @@ class RotationService:
                 else None
             ),
             "playlists": self._store.library_matches(track["id"], track.get("isrc"), key),
+            "on_live_lists": self._live_hits(live, track["id"], track.get("isrc"), key),
         }
 
     @staticmethod
@@ -471,12 +505,13 @@ class RotationService:
         if len(uris) > LIBRARY_CHECK_MAX:
             raise ToolError(f"at most {LIBRARY_CHECK_MAX} uris per call")
         refreshed = await self._ensure_library_index(cfg, refresh)
+        live = self._live_index(rotation)
         checked = []
         for uri in uris:
             track = await self._client.get_item("track", uri, market=cfg["market"])
             if not track:
                 raise ToolError(f"track not found: {uri}")
-            checked.append(self._check_track(rotation, track))
+            checked.append(self._check_track(rotation, track, live))
         return {"tracks": checked, "index_refreshed_at": refreshed}
 
     @_boundary
@@ -510,6 +545,12 @@ class RotationService:
                 state = "active" if m["active"] else "inactive"
                 raise ToolError(
                     f"already in the pool as {m['artist']} - {m['title']} ({m['source']}, {state})"
+                )
+            if cfg["exclusive"] and check["on_live_lists"]:
+                w = check["on_live_lists"][0]
+                raise ToolError(
+                    f"{track['name']} is on the {w['rotation']} list of {w['date']}, and this "
+                    "rotation is exclusive: pick another track"
                 )
             if check["playlists"] and not allow_owned:
                 names = ", ".join(p["playlist_name"] for p in check["playlists"])
@@ -553,7 +594,7 @@ class RotationService:
         exclude: list[str] | None = None,
         pin: list[Json] | None = None,
     ) -> Json:
-        async with self._lock(rotation):
+        async with self._lock(rotation), self._generate_lock:
             return await self._generate(rotation, date, dry_run, force, exclude, pin)
 
     def _run_pins(
@@ -632,6 +673,12 @@ class RotationService:
                 held[tid] = "excluded for this run"
             elif self._store.pool_track(rotation, tid) is None:
                 exclude_unknown.append(uri)
+        if cfg["exclusive"]:
+            live = self._live_index(rotation)
+            for r in pool:
+                hits = self._live_hits(live, r["track_id"], r["isrc"], r["title_key"])
+                if hits and r["track_id"] not in held:
+                    held[r["track_id"]] = f"on the {hits[0]['rotation']} list of {hits[0]['date']}"
         ecfg = engine_config(cfg)
         period = cfg["period_days"]
         rng = random.Random(f"{rotation}:{d}")  # same seed => dry run and real run agree
@@ -1081,6 +1128,8 @@ class RotationService:
             ):
                 if key in changes and changes[key] > cap:
                     raise ToolError(f"{key} must be at most {cap}")
+            if "exclusive" in changes and not isinstance(changes["exclusive"], bool):
+                raise ToolError("exclusive must be true or false")
             if "lookahead_margin" in changes and changes["lookahead_margin"] < 0:
                 raise ToolError("lookahead_margin must be 0 or more")
             if "taste_brief" in changes:

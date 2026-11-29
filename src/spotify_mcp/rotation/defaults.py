@@ -29,6 +29,9 @@ BASE: dict[str, Any] = {
     # Position rules: [{"position": 1 | "first" | "last", "artist": "Sade"}, ...]. That slot of
     # every daily playlist holds a track by that artist; unmet rules are logged as relaxations.
     "position_rules": [],
+    # Exclusive: never pick a song that is on a dated list of another rotation still on Spotify
+    # (matched by id, ISRC or normalized title + artist); pool_add refuses such a song too.
+    "exclusive": False,
 }
 
 CANDLELIGHT_TASTE_BRIEF = """\
@@ -77,4 +80,5 @@ EDITABLE: tuple[str, ...] = (
     "movements",
     "per_movement",
     "period_days",
+    "exclusive",
 )

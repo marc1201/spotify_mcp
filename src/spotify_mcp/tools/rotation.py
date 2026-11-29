@@ -23,8 +23,9 @@ def register(mcp: FastMCP) -> None:
         uris: list[str], rotation: str = "candlelight", refresh: bool = False
     ) -> dict:
         """For each track: the owned playlists that already contain it (matched by id, ISRC, or
-        normalized title + primary artist) and whether it is in the rotation pool. Uses an index of
-        your playlists refreshed every 12 hours; refresh=true rebuilds it now."""
+        normalized title + primary artist), whether it is in the rotation pool, and
+        on_live_lists: the dated lists of other rotations still on Spotify that hold it (always
+        current). The playlist index is refreshed every 12 hours; refresh=true rebuilds it now."""
         return await get_service().library_check(uris, rotation=rotation, refresh=refresh)
 
     @mcp.tool
@@ -147,6 +148,7 @@ def register(mcp: FastMCP) -> None:
         movements: int | None = None,
         per_movement: int | None = None,
         period_days: int | None = None,
+        exclusive: bool | None = None,
     ) -> dict:
         """Read the rotation's config, or change the given fields (the rest stay).
         Shape: track_count (max 100), movements and per_movement (movements x per_movement =
@@ -158,7 +160,9 @@ def register(mcp: FastMCP) -> None:
         an artist already in the pool, e.g. [{"position": "first", "artist": "Sade",
         "movements": [1, 2]}]; position is 1-based or 'first'/'last', movements (optional) are
         where the track may come from; pass [] to clear. new_song_daily_until is YYYY-MM-DD.
-        Changes apply from the next run."""
+        exclusive=true: this rotation never picks a song that is on another rotation's dated list
+        still on Spotify (held back for that run, reported in held_back), and rotation_pool_add
+        refuses such a song. Changes apply from the next run."""
         return await get_service().config(
             rotation,
             taste_brief=taste_brief,
@@ -175,4 +179,5 @@ def register(mcp: FastMCP) -> None:
             movements=movements,
             per_movement=per_movement,
             period_days=period_days,
+            exclusive=exclusive,
         )
