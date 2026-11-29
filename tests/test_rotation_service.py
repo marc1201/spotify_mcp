@@ -840,3 +840,29 @@ def test_exclusive_rotations_never_share_a_live_song(svc):
         "candlelight", "2026-10-19"
     )  # the list is gone: free again
     assert run(service.generate("second", "2026-10-20", dry_run=True))["held_back"] == []
+
+
+def test_weekend_skips_a_movement_and_keeps_the_length(svc):
+    service, _, clock = svc
+    with pytest.raises(ToolError, match="1-4"):
+        run(service.config("candlelight", weekend_skip_movements=[5]))
+    with pytest.raises(ToolError, match="evenly"):
+        run(service.config("candlelight", weekend_skip_movements=[1, 2, 3, 4]))
+    run(service.config("candlelight", weekend_skip_movements=[4]))
+    sat = run(service.generate("candlelight", "2026-10-24", dry_run=True))
+    assert len(sat["tracks"]) == 24 and {t["movement"] for t in sat["tracks"]} == {1, 2, 3}
+    assert sat["rule_report"]["skipped_movements"] == [4]
+    mon = run(service.generate("candlelight", "2026-10-26", dry_run=True))
+    assert {t["movement"] for t in mon["tracks"]} == {1, 2, 3, 4}
+    assert "skipped_movements" not in mon["rule_report"]
+    with pytest.raises(ToolError, match="weekend_skip_movements"):
+        run(service.config("candlelight", movements=3, per_movement=8))  # the shape is re-checked
+
+    clock.day = dt.date(2026, 10, 24)  # a Saturday: a new song of the skipped tier waits
+    run(service.pool_add("candlelight", "t960", 4, "fits"))
+    sat = run(service.generate("candlelight", dry_run=True))
+    waiting = [h for h in sat["held_back"] if h["uri"] == "spotify:track:t960"]
+    assert waiting and "skipped on weekends" in waiting[0]["reason"]
+    clock.day = dt.date(2026, 10, 26)
+    mon = run(service.generate("candlelight", dry_run=True))
+    assert [t["uri"] for t in mon["tracks"] if t["bucket"] == "debut"] == ["spotify:track:t960"]

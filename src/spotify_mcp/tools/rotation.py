@@ -149,6 +149,7 @@ def register(mcp: FastMCP) -> None:
         per_movement: int | None = None,
         period_days: int | None = None,
         exclusive: bool | None = None,
+        weekend_skip_movements: list[int] | None = None,
     ) -> dict:
         """Read the rotation's config, or change the given fields (the rest stay).
         Shape: track_count (max 100), movements and per_movement (movements x per_movement =
@@ -162,7 +163,9 @@ def register(mcp: FastMCP) -> None:
         where the track may come from; pass [] to clear. new_song_daily_until is YYYY-MM-DD.
         exclusive=true: this rotation never picks a song that is on another rotation's dated list
         still on Spotify (held back for that run, reported in held_back), and rotation_pool_add
-        refuses such a song. Changes apply from the next run."""
+        refuses such a song. weekend_skip_movements: movements left out on Saturdays and Sundays,
+        the list keeping its length over the rest (e.g. [4] turns 4 x 6 into 3 x 8); [] clears.
+        Changes apply from the next run."""
         return await get_service().config(
             rotation,
             taste_brief=taste_brief,
@@ -180,4 +183,5 @@ def register(mcp: FastMCP) -> None:
             per_movement=per_movement,
             period_days=period_days,
             exclusive=exclusive,
+            weekend_skip_movements=weekend_skip_movements,
         )

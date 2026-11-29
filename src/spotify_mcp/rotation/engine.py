@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import datetime as dt
 from collections import Counter
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from random import Random
 from typing import Any, NamedTuple
 
@@ -72,7 +72,9 @@ def select(
 ) -> Selection:
     """Pick cfg['size'] tracks for `today`. cfg keys: size, movements (default 4), per_movement,
     period_days (default 1: gaps count in days; 7: in weeks), cap_3_4, cap_3_5, min_fresh,
-    artist_cap, lookahead_margin. `rng` must be seeded by the caller with the rotation
+    artist_cap, lookahead_margin, and movement_ids (default 1..movements): the movements this list
+    plays, in order; a track from any other movement is not eligible (a weekend without the
+    energetic tier). `rng` must be seeded by the caller with the rotation
     and the date so that a dry run and the real run agree. Each position rule is a dict
     {position: 1-based slot, artist: primary artist, movements?: the movements its track may come
     from (default: the slot's own), track_id?: that exact track instead of the artist's least
@@ -81,7 +83,7 @@ def select(
     pool = sorted(pool, key=lambda s: s["id"])
     size, per_movement = cfg["size"], cfg["per_movement"]
     n_movements = cfg.get("movements", 4)
-    moves = list(range(1, n_movements + 1))
+    moves = list(cfg.get("movement_ids") or range(1, n_movements + 1))
     period = cfg.get("period_days", 1)
     cap_34, cap_345, min_fresh = cfg["cap_3_4"], cfg["cap_3_5"], cfg["min_fresh"]
     artist_cap, margin = cfg["artist_cap"], cfg["lookahead_margin"]
@@ -89,7 +91,7 @@ def select(
     def bucket(s: Track) -> str:
         return bucket_of(gap_of(s, today, period))
 
-    elig = [s for s in pool if s["active"] and bucket(s) != "X"]
+    elig = [s for s in pool if s["active"] and bucket(s) != "X" and s["move"] in moves]
     jitter = {s["id"]: rng.random() for s in elig}
 
     def key(s: Track) -> tuple[int, int, float]:
@@ -223,13 +225,16 @@ def select(
         "R4_rested": per_bucket["F"],
         "artist_max": max(per_artist.values(), default=0),
     }
-    ordered = order(chosen, slot, pins, n_movements)
+    ordered = order(chosen, slot, pins, moves)
     pinned = {i + 1: s["id"] for i, s in enumerate(ordered) if s["id"] in pins}
     return Selection(ordered, slot, report, relaxations, pinned)
 
 
 def order(
-    chosen: list[Track], slot: dict[str, int], pins: Pins | None = None, movements: int = 4
+    chosen: list[Track],
+    slot: dict[str, int],
+    pins: Pins | None = None,
+    movements: int | Sequence[int] = 4,
 ) -> list[Track]:
     """Movements in order; inside a movement, source order unless that would repeat an artist, with
     pinned tracks fixed at their slot. Each free slot takes the earliest track whose artist differs
@@ -237,7 +242,7 @@ def order(
     spread out instead of piling up at the end."""
     pins = pins or {}
     out: list[Track] = []
-    for m in range(1, movements + 1):
+    for m in range(1, movements + 1) if isinstance(movements, int) else movements:
         tracks = [s for s in chosen if slot[s["id"]] == m]
         n = len(tracks)
         fixed: dict[int, Track] = {}

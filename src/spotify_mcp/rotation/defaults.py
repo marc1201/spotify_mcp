@@ -32,6 +32,9 @@ BASE: dict[str, Any] = {
     # Exclusive: never pick a song that is on a dated list of another rotation still on Spotify
     # (matched by id, ISRC or normalized title + artist); pool_add refuses such a song too.
     "exclusive": False,
+    # Movements left out on Saturdays and Sundays (in the rotation's time zone); the list keeps
+    # track_count over the movements left, which must share it evenly: [4] of 4 x 6 -> 3 x 8.
+    "weekend_skip_movements": [],
 }
 
 CANDLELIGHT_TASTE_BRIEF = """\
@@ -81,4 +84,5 @@ EDITABLE: tuple[str, ...] = (
     "per_movement",
     "period_days",
     "exclusive",
+    "weekend_skip_movements",
 )

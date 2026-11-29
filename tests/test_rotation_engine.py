@@ -266,3 +266,12 @@ def test_track_pins_come_before_artist_rules():
     gone = [{"position": 2, "artist": "X", "track_id": "nope"}]
     sel = engine.select(pool, dt.date(2026, 11, 1), random.Random(1), CFG, position_rules=gone)
     assert sel.relaxations == ["position 2: pinned track nope not placed"]
+
+
+def test_movement_ids_leave_a_tier_out_and_keep_the_length():
+    cfg = {**CFG, "per_movement": 8, "movement_ids": [1, 2, 3]}
+    sel = engine.select(build_pool(), dt.date(2026, 11, 1), random.Random(1), cfg)
+    assert len(sel.tracks) == 24 and all(s["move"] != 4 for s in sel.tracks)
+    assert collections.Counter(sel.movements.values()) == {1: 8, 2: 8, 3: 8}
+    played = [sel.movements[s["id"]] for s in sel.tracks]
+    assert played == sorted(played) and sel.relaxations == []

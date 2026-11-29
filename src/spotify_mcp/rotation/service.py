@@ -68,10 +68,23 @@ def norm_key(title: str, artist: str) -> str:
     return f"{norm(title)}|{norm(artist)}"
 
 
-def engine_config(cfg: Json) -> dict[str, int]:
-    """Percent rules -> counts for the engine. Caps round down, minimums round up."""
+def skipped_movements(cfg: Json, day: dt.date | None) -> list[int]:
+    """The movements this day's list leaves out: weekend_skip_movements on a Saturday or Sunday."""
+    if day is None or day.weekday() < 5 or cfg["movements"] <= 1:
+        return []
+    return sorted(set(cfg.get("weekend_skip_movements") or []))
+
+
+def engine_config(cfg: Json, day: dt.date | None = None) -> dict[str, Any]:
+    """Percent rules -> counts for the engine. Caps round down, minimums round up. On a day that
+    skips movements, the list keeps its length over the movements left (24 over 3 -> 8 each)."""
     n = cfg["track_count"]
     single = cfg["movements"] <= 1
+    skip = skipped_movements(cfg, day)
+    extra: dict[str, Any] = {}
+    if skip:
+        moves = [m for m in range(1, cfg["movements"] + 1) if m not in skip]
+        extra = {"movement_ids": moves, "per_movement": n // len(moves)}
     return {
         "size": n,
         "movements": 1 if single else cfg["movements"],
@@ -82,6 +95,7 @@ def engine_config(cfg: Json) -> dict[str, int]:
         "min_fresh": -(-cfg["min_fresh_pct"] * n // 100),
         "artist_cap": cfg["artist_cap"],
         "lookahead_margin": cfg["lookahead_margin"],
+        **extra,
     }
 
 
@@ -245,6 +259,28 @@ class RotationService:
                 entry["movements"] = sorted(set(moves))
             out.append(entry)
         return sorted(out, key=lambda r: r["position"])
+
+    @staticmethod
+    def _validate_weekend(cfg: Json) -> list[int]:
+        value = cfg.get("weekend_skip_movements")
+        if not isinstance(value, list) or not all(
+            isinstance(m, int) and not isinstance(m, bool) for m in value
+        ):
+            raise ToolError("weekend_skip_movements must be a list of movement numbers; [] clears")
+        skip = sorted(set(value))
+        if not skip:
+            return []
+        n_moves, size = cfg["movements"], cfg["track_count"]
+        if n_moves <= 1 or not all(1 <= m <= n_moves for m in skip):
+            raise ToolError(
+                f"weekend_skip_movements must name movements 1-{n_moves} (of more than 1)"
+            )
+        left = n_moves - len(skip)
+        if left < 1 or size % left:
+            raise ToolError(
+                f"after skipping {skip}, {left} movement(s) must share the {size} tracks evenly"
+            )
+        return skip
 
     @staticmethod
     def _marker(d: str) -> str:
@@ -679,7 +715,11 @@ class RotationService:
                 hits = self._live_hits(live, r["track_id"], r["isrc"], r["title_key"])
                 if hits and r["track_id"] not in held:
                     held[r["track_id"]] = f"on the {hits[0]['rotation']} list of {hits[0]['date']}"
-        ecfg = engine_config(cfg)
+        ecfg = engine_config(cfg, day)
+        skip = skipped_movements(cfg, day)
+        for tid in debut_ids:  # owed to the next run that plays its movement
+            if by_id[tid]["movement"] in skip and tid not in held:
+                held[tid] = f"debut waits: movement {by_id[tid]['movement']} is skipped on weekends"
         period = cfg["period_days"]
         rng = random.Random(f"{rotation}:{d}")  # same seed => dry run and real run agree
         pins = self._run_pins(cfg, day, by_id, held, pin or [])
@@ -725,6 +765,8 @@ class RotationService:
             "artist_max": sel.report["artist_max"],
             "relaxations": sel.relaxations,
         }
+        if skip:
+            report["skipped_movements"] = skip
         if rules:
             by_pos = {t["position"]: t for t in tracks}
             report["position_rules"] = []
@@ -1152,6 +1194,12 @@ class RotationService:
                 raise ToolError(
                     f"movements x per_movement must equal track_count "
                     f"({merged['movements']} x {merged['per_movement']} != {merged['track_count']})"
+                )
+            if "weekend_skip_movements" in changes or (
+                merged.get("weekend_skip_movements") and {"movements", "track_count"} & set(changes)
+            ):
+                changes["weekend_skip_movements"] = merged["weekend_skip_movements"] = (
+                    self._validate_weekend(merged)
                 )
             if "period_days" in changes and "retention_days" not in changes:
                 if merged["retention_days"] < 2 * merged["period_days"]:
