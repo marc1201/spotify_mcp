@@ -11,7 +11,9 @@ import random
 import pytest
 from fastmcp.exceptions import ToolError
 
+from spotify_mcp.client import RateLimitedError
 from spotify_mcp.rotation import defaults
+from spotify_mcp.rotation import service as service_module
 from spotify_mcp.rotation.service import RotationService, engine_config, norm_key
 from spotify_mcp.rotation.store import Store
 
@@ -54,6 +56,8 @@ class FakeClient:
         self.fail_next_create = False
         self.fail_next_replace = False
         self.omit_owner_id = False
+        self.lookups_left: int | None = None  # track lookups before a rate limit, None = never
+        self.inflight = self.max_inflight = 0
         self._n = 0
 
     async def me(self):
@@ -85,6 +89,14 @@ class FakeClient:
 
     async def get_item(self, item_type, id_or_uri, market=None):
         self.calls.append(("get_item", id_or_uri, market))
+        if self.lookups_left is not None:
+            if not self.lookups_left:
+                raise RateLimitedError("Spotify rate limit hit. Wait ~3600s and retry.", 3600)
+            self.lookups_left -= 1
+        self.inflight += 1
+        self.max_inflight = max(self.max_inflight, self.inflight)
+        await asyncio.sleep(0)  # let a concurrent caller in, were nothing to stop it
+        self.inflight -= 1
         t = self.catalog.get(id_or_uri.split(":")[-1])
         if t is None:
             raise ToolError(f"Not found (404): {id_or_uri}")
@@ -648,6 +660,33 @@ def add_wehmut(client, n=69):
         "items": items,
     }
     client.catalog.update({t["id"]: t for t in items})
+
+
+def test_enrich_runs_one_pass_at_a_time_and_stops_on_a_rate_limit(svc, monkeypatch):
+    service, client, _ = svc
+    monkeypatch.setattr(service_module, "ENRICH_PAUSE_S", 0)
+    add_wehmut(client)
+    run(service.seed("wehmut", ["wehmut"]))
+    for rotation in ("candlelight", "wehmut"):
+        for p in service._pool_view(rotation, before=None, active_only=True)[:6]:
+            service._store.update_pool_track(rotation, p["track_id"], {"release_year": None})
+
+    async def both():
+        return await asyncio.gather(
+            service.pool_enrich("candlelight"), service.pool_enrich("wehmut")
+        )
+
+    assert [r["left"] for r in run(both())] == [0, 0]
+    assert client.max_inflight == 1  # the second pass waited for the first
+
+    for p in service._pool_view("candlelight", before=None, active_only=True)[:6]:
+        service._store.update_pool_track("candlelight", p["track_id"], {"release_year": None})
+    client.lookups_left = 2
+    out = run(service.pool_enrich("candlelight"))
+    assert out["filled"] + out["unknown"] == 2 and out["left"] == 4
+    assert out["rate_limited"]["retry_after_s"] == 3600
+    assert out["rate_limited"]["until"] == "2026-10-19 08:00 WEST"  # 07:00 Lisbon + 1 h
+    assert service._rate_limited({"timezone": "UTC"}, float("nan"))["retry_after_s"] == 7 * 86400
 
 
 def test_seed_spreads_movements_evenly(svc):

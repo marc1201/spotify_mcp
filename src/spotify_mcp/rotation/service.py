@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 from fastmcp.exceptions import ToolError
 
-from ..client import SpotifyClient, _api, get_client, parse_id
+from ..client import RateLimitedError, SpotifyClient, _api, get_client, parse_id
 from . import defaults, engine
 from .store import Store, get_store
 
@@ -52,7 +52,11 @@ POOL_FLOOR_MAX = 5000
 NEW_SONGS_MAX = 10
 ROTATION_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 LANG_RE = re.compile(r"^[a-z]{2}$")  # ISO 639-1
-ENRICH_MAX = 100
+ENRICH_MAX = 50
+# Between two lookups of one pass: 50 take about 20 s. On 2026-11-30 four passes of 100 at once
+# made Spotify block single-track lookups until the next morning.
+ENRICH_PAUSE_S = 0.4
+RETRY_AFTER_MAX_S = 7 * 86400  # a Retry-After beyond this, or not a number, reads as this
 FIND_MAX = 50  # queries per find_tracks call
 FIND_CONCURRENCY = 4  # searches in flight at once, gentle on Spotify's rate limit
 FIND_TEXT_MAX = 200
@@ -165,6 +169,8 @@ class RotationService:
         # One generate at a time across rotations: a run then always sees every other rotation's
         # finished list, which exclusivity depends on.
         self._generate_lock = asyncio.Lock()
+        # One enrich pass at a time across rotations, since each lookup is a Spotify call.
+        self._enrich_lock = asyncio.Lock()
 
     # ---- helpers ------------------------------------------------------------
 
@@ -1424,14 +1430,21 @@ class RotationService:
 
     @_boundary
     async def pool_enrich(self, rotation: str, limit: int = 50) -> Json:
-        """Look up the release year of up to `limit` pool tracks that have none yet."""
-        async with self._lock(rotation):
+        """Look up the release year of up to `limit` pool tracks that have none yet: one pass at
+        a time across rotations, paced. A rate limit ends the pass early, keeps what it filled
+        and says in `rate_limited` when to go on."""
+        async with self._lock(rotation), self._enrich_lock:
             cfg = self._cfg(rotation)
             limit = min(max(1, limit), ENRICH_MAX)
-            filled, unknown, not_found = 0, 0, []
-            for row in self._store.missing_years(rotation, limit):
+            filled, unknown, not_found, limited = 0, 0, [], None
+            for i, row in enumerate(self._store.missing_years(rotation, limit)):
+                if i:
+                    await asyncio.sleep(ENRICH_PAUSE_S)
                 try:
                     track = await self._client.get_item("track", row["uri"], market=cfg["market"])
+                except RateLimitedError as exc:
+                    limited = self._rate_limited(cfg, exc.retry_after)
+                    break
                 except ToolError as exc:
                     if "404" not in str(exc):
                         raise
@@ -1443,7 +1456,20 @@ class RotationService:
                 filled += year > 0
                 unknown += year == 0
             left = len(self._store.missing_years(rotation, POOL_FLOOR_MAX))
-            return {"filled": filled, "unknown": unknown, "not_found": not_found, "left": left}
+            out = {"filled": filled, "unknown": unknown, "not_found": not_found, "left": left}
+            if limited:
+                out["rate_limited"] = limited
+            return out
+
+    def _rate_limited(self, cfg: Json, retry_after: float) -> Json:
+        secs = retry_after if 0 <= retry_after <= RETRY_AFTER_MAX_S else RETRY_AFTER_MAX_S
+        until = self._now(ZoneInfo(cfg["timezone"])) + dt.timedelta(seconds=secs)
+        return {
+            "retry_after_s": int(secs + 0.999),
+            "until": until.strftime("%Y-%m-%d %H:%M %Z"),
+            "note": "Spotify blocks track lookups until then: what was filled is kept, call "
+            "again after it",
+        }
 
     @_boundary
     async def delete(self, rotation: str, confirm: str = "") -> Json:

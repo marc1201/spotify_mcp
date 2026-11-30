@@ -261,3 +261,23 @@ def test_track_keeps_the_album_release_date():
     t = models.track({"name": "x", "album": {"name": "A", "release_date": "1984-07-16"}})
     assert t["release_date"] == "1984-07-16"
     assert models.track({"name": "x"})["release_date"] is None
+
+
+def test_a_long_429_reaches_callers_as_rate_limited_error():
+    import asyncio
+
+    import httpx
+
+    from spotify_mcp.client import RateLimitedError, SpotifyClient
+
+    hits: list = []
+
+    def handler(request):
+        hits.append(request.url.path)
+        return httpx.Response(429, headers={"Retry-After": "3600"})
+
+    client = SpotifyClient(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    client._token = lambda: "test-token"  # type: ignore[method-assign]
+    with pytest.raises(RateLimitedError, match="Wait ~3600s") as exc:
+        asyncio.run(client.get_item("track", ID))
+    assert exc.value.retry_after == 3600 and hits == [f"/v1/tracks/{ID}"]  # no retry for 1 h

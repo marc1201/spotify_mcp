@@ -166,9 +166,13 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool
     async def rotation_pool_enrich(rotation: str = "candlelight", limit: int = 50) -> dict:
-        """Look up the release year of up to `limit` (max 100) pool tracks that have none yet,
-        one Spotify call each. Returns filled, unknown, not_found and how many are left; call it
-        again until left is 0. Needed once for pools seeded before years were stored."""
+        """Look up the release year of up to `limit` (max 50) pool tracks that have none yet,
+        one Spotify call each. The server paces them (about 20 s for 50) and runs one call at a
+        time across rotations, so call it for one rotation after another, never in parallel.
+        Returns filled, unknown, not_found and how many are left; call it again until left is 0.
+        If the result has `rate_limited`, Spotify is blocking track lookups: what was filled is
+        kept, so stop and call again after its `until`. Needed once for pools seeded before
+        years were stored."""
         return await get_service().pool_enrich(rotation, limit=limit)
 
     @mcp.tool(annotations={"destructiveHint": True})

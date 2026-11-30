@@ -108,6 +108,15 @@ def _assert_spotify_url(url: str) -> None:
         raise SpotifyError(f"refusing non-Spotify URL: {url[:64]}")
 
 
+class RateLimitedError(ToolError):
+    """A 429 that Spotify asked to wait out longer than a retry: callers that loop can stop,
+    keep what they did, and say when to go on."""
+
+    def __init__(self, message: str, retry_after: float):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 def _api(fn):
     """Convert internal Spotify errors into clean, actionable FastMCP ToolErrors at the boundary."""
 
@@ -122,6 +131,8 @@ def _api(fn):
             raise ToolError(msg) from None
         except ToolError:
             raise
+        except SpotifyRateLimited as exc:
+            raise RateLimitedError(exc.user_message, exc.retry_after) from None
         except SpotifyError as exc:
             raise ToolError(exc.user_message) from None
 
