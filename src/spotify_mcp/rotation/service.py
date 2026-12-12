@@ -52,6 +52,8 @@ POOL_FLOOR_MAX = 5000
 NEW_SONGS_MAX = 10
 ROTATION_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 LANG_RE = re.compile(r"^[a-z]{2}$")  # ISO 639-1
+ORDER_MODES = ("shuffle", "source")
+OPENER_RUNS = 7  # the opener avoids the artists that opened this many runs before
 ENRICH_MAX = 50
 # Between two lookups of one pass: 50 take about 20 s. On 2026-11-30 four passes of 100 at once
 # made Spotify block single-track lookups until the next morning.
@@ -125,6 +127,13 @@ def engine_config(cfg: Json, day: dt.date | None = None) -> dict[str, Any]:
         "lang_max": {k: v * n // 100 for k, v in (cfg["lang_max_pct"] or {}).items()},
         **extra,
     }
+
+
+def opener_position(cfg: Json) -> int:
+    """The first slot no position rule holds: where the list opens, for the opener's variety. A
+    one-run pin there leaves it where it is: that day's pinned artist counts as the opener."""
+    taken = {r["position"] for r in cfg.get("position_rules") or []}
+    return next(p for p in range(1, cfg["track_count"] + 2) if p not in taken)
 
 
 def movement_for(position: int, length: int, movements: int) -> int:
@@ -981,7 +990,20 @@ class RotationService:
         for t in candidates:
             if t["id"] in held:
                 t["active"] = False
-        sel = engine.select(candidates, day, rng, ecfg, debut_ids, position_rules=rules)
+        order_rng, openers = None, []
+        if cfg["order"] == "shuffle":  # a stream of its own: the picking stays as it was
+            order_rng = random.Random(f"{rotation}:{d}:order")
+            openers = self._store.artists_at(rotation, opener_position(cfg), d, OPENER_RUNS)
+        sel = engine.select(
+            candidates,
+            day,
+            rng,
+            ecfg,
+            debut_ids,
+            position_rules=rules,
+            order_rng=order_rng,
+            recent_openers=openers,
+        )
 
         tracks = []
         for pos, t in enumerate(sel.tracks, 1):
@@ -1558,6 +1580,8 @@ class RotationService:
                     raise ToolError(
                         'lang_max_pct must map language codes to 1-100, e.g. {"fr": 30}; {} clears'
                     )
+            if "order" in changes and changes["order"] not in ORDER_MODES:
+                raise ToolError("order must be 'shuffle' or 'source'")
             nsr = changes.get("new_songs_per_run")
             if nsr is not None and (not is_int(nsr) or not 1 <= nsr <= NEW_SONGS_MAX):
                 raise ToolError(f"new_songs_per_run must be 1-{NEW_SONGS_MAX}")

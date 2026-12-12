@@ -689,6 +689,31 @@ def test_enrich_runs_one_pass_at_a_time_and_stops_on_a_rate_limit(svc, monkeypat
     assert service._rate_limited({"timezone": "UTC"}, float("nan"))["retry_after_s"] == 7 * 86400
 
 
+def test_order_varies_daily_and_the_opener_rotates(svc):
+    service, _, clock = svc
+    dry = run(service.generate("candlelight", dry_run=True))
+    real = run(service.generate("candlelight"))
+    assert [t["track_id"] for t in dry["tracks"]] == [t["track_id"] for t in real["tracks"]]
+    openers = [real["tracks"][0]["artist"]]
+    for _ in range(13):
+        clock.advance()
+        openers.append(run(service.generate("candlelight"))["tracks"][0]["artist"])
+    for i, artist in enumerate(openers):  # nobody opens again within the next 7 runs
+        assert artist not in openers[i + 1 : i + 1 + service_module.OPENER_RUNS], openers
+
+    clock.advance()
+    shuffled = run(service.generate("candlelight", dry_run=True))["tracks"]
+    run(service.config("candlelight", order="source"))
+    source = run(service.generate("candlelight", dry_run=True))["tracks"]
+    assert sorted(t["track_id"] for t in source) == sorted(t["track_id"] for t in shuffled)
+    assert [t["track_id"] for t in source] != [t["track_id"] for t in shuffled]
+    with pytest.raises(ToolError, match="order must be"):
+        run(service.config("candlelight", order="random"))
+    assert service_module.opener_position({"track_count": 24, "position_rules": []}) == 1
+    rules = [{"position": 1}, {"position": 2}, {"position": 24}]
+    assert service_module.opener_position({"track_count": 24, "position_rules": rules}) == 3
+
+
 def test_seed_spreads_movements_evenly(svc):
     service, client, _ = svc
     add_wehmut(client)

@@ -341,6 +341,18 @@ class Store:
             (rotation_id, day),
         ).fetchone()[0]
 
+    def artists_at(self, rotation_id: str, position: int, before: str, limit: int) -> list[str]:
+        """The primary artist at `position` in each of the last `limit` runs before `before`,
+        newest first."""
+        rows = self._db.execute(
+            "SELECT p.primary_artist FROM daily_tracks t JOIN pool p"
+            " ON p.rotation_id = t.rotation_id AND p.track_id = t.track_id"
+            " WHERE t.rotation_id=? AND t.position=? AND t.run_date<?"
+            " ORDER BY t.run_date DESC LIMIT ?",
+            (rotation_id, position, before, limit),
+        ).fetchall()
+        return [r[0] for r in rows]
+
     def last_new_song_date(self, rotation_id: str) -> str | None:
         r = self._db.execute(
             "SELECT MAX(added_on) AS d FROM pool WHERE rotation_id=? AND source='new'",

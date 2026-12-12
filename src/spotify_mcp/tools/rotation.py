@@ -207,6 +207,7 @@ def register(mcp: FastMCP) -> None:
         vintage_before: int | None = None,
         vintage_max: int | None = None,
         lang_max_pct: dict[str, int] | None = None,
+        order: str | None = None,
     ) -> dict:
         """Read the rotation's config, or change the given fields (the rest stay).
         Shape: track_count (max 100), movements and per_movement (movements x per_movement =
@@ -231,7 +232,10 @@ def register(mcp: FastMCP) -> None:
         at most vintage_max tracks released before the year vintage_before (0 clears), and
         lang_max_pct, e.g. {"fr": 30, "en": 70}, at most that share per language ({} clears);
         tracks with no year or language are not counted, and the caps are relaxed (logged) only
-        when they alone would leave the list short. Changes apply from the next run."""
+        when they alone would leave the list short. order: "shuffle" (default) varies the order
+        inside each movement every day, the same for a dry run and the real run, and the first
+        slot no position rule holds avoids the artists that opened the last 7 lists; "source"
+        keeps the pool's order. Changes apply from the next run."""
         return await get_service().config(
             rotation,
             taste_brief=taste_brief,
@@ -256,4 +260,5 @@ def register(mcp: FastMCP) -> None:
             vintage_before=vintage_before,
             vintage_max=vintage_max,
             lang_max_pct=lang_max_pct,
+            order=order,
         )

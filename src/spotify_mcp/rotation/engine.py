@@ -1,7 +1,8 @@
 """Selection algorithm for the daily rotation (spec steps 1-8). Pure Python, no I/O.
 
-select() picks the day's tracks and order() sequences them. Ported from Marc's reference
-rotation_v2.py with two additions: the pool is sorted by track id before the seeded tiebreak is
+select() picks the day's tracks and order() sequences them: a seeded shuffle inside each movement,
+with the opener's artist varied over the last runs (source order on request). Ported from Marc's
+reference rotation_v2.py with two additions: the pool is sorted by track id before the seeded tiebreak is
 drawn, so the result depends only on (pool contents, date, seed) and never on the order rows came
 out of the database; and position rules ("slot 1 must be Sade") reserve their track first and pin
 it in the final order.
@@ -70,6 +71,8 @@ def select(
     cfg: dict[str, int],
     debut_ids: Collection[str] = (),
     position_rules: Iterable[dict[str, Any]] = (),
+    order_rng: Random | None = None,
+    recent_openers: Sequence[str] = (),
 ) -> Selection:
     """Pick cfg['size'] tracks for `today`. cfg keys: size, movements (default 4), per_movement,
     period_days (default 1: gaps count in days; 7: in weeks), cap_3_4, cap_3_5, min_fresh,
@@ -83,7 +86,8 @@ def select(
     {position: 1-based slot, artist: primary artist, movements?: the movements its track may come
     from (default: the slot's own), track_id?: that exact track instead of the artist's least
     played one}; its track is reserved before anything else, least played first, and a rule that
-    cannot be met is logged in relaxations, never an error."""
+    cannot be met is logged in relaxations, never an error. `order_rng` and `recent_openers` go to
+    order(); a generator of its own keeps the picking the same whatever the order."""
     pool = sorted(pool, key=lambda s: s["id"])
     size, per_movement = cfg["size"], cfg["per_movement"]
     n_movements = cfg.get("movements", 4)
@@ -260,7 +264,7 @@ def select(
         "languages": dict(sorted(per_lang.items())),
         "vintage": vintage,
     }
-    ordered = order(chosen, slot, pins, moves)
+    ordered = order(chosen, slot, pins, moves, order_rng, recent_openers)
     pinned = {i + 1: s["id"] for i, s in enumerate(ordered) if s["id"] in pins}
     return Selection(ordered, slot, report, relaxations, pinned)
 
@@ -270,12 +274,22 @@ def order(
     slot: dict[str, int],
     pins: Pins | None = None,
     movements: int | Sequence[int] = 4,
+    rng: Random | None = None,
+    recent_openers: Sequence[str] = (),
 ) -> list[Track]:
-    """Movements in order; inside a movement, source order unless that would repeat an artist, with
-    pinned tracks fixed at their slot. Each free slot takes the earliest track whose artist differs
-    from both neighbours, preferring the artist with the most tracks still waiting, so repeats are
-    spread out instead of piling up at the end."""
+    """Movements in order; inside a movement, source order, or with `rng` (seeded by the caller
+    with the rotation and the date) a shuffle, with pinned tracks fixed at their slot. Each free
+    slot takes the earliest track whose artist differs from both neighbours, preferring the artist
+    with the most tracks still waiting, so repeats are spread out instead of piling up at the end.
+    The opener, the first slot no pin holds, takes an artist not in `recent_openers` (who held that
+    slot in the last runs, newest first) where its options allow, else the one that held it
+    longest ago."""
     pins = pins or {}
+    opened_ago: dict[str, int] = {}
+    for i, artist in enumerate(recent_openers):
+        opened_ago.setdefault(artist, i)
+    never = len(recent_openers)  # ranks after every artist that opened
+    opener = True
     out: list[Track] = []
     for m in range(1, movements + 1) if isinstance(movements, int) else movements:
         tracks = [s for s in chosen if slot[s["id"]] == m]
@@ -291,6 +305,9 @@ def order(
                 i = next(j for j in [*range(i - 1, -1, -1), *range(i + 1, n)] if j not in fixed)
             fixed[i] = s
         left = sorted((s for s in tracks if s["id"] not in pins), key=lambda s: s.get("src_pos", 0))
+        if rng is not None:
+            left.sort(key=lambda s: s["id"])  # so the shuffle depends on the seed alone
+            rng.shuffle(left)
         seq: list[Track] = []
         for i in range(n):
             if i in fixed:
@@ -305,9 +322,13 @@ def order(
                 or left
             )
             most = max(waiting[s["artist"]] for s in options)
-            pick = (
-                next(s for s in options if waiting[s["artist"]] == most) if most > 1 else options[0]
-            )
+            if opener and recent_openers:
+                pick = max(options, key=lambda s: opened_ago.get(s["artist"], never))
+            elif most > 1:
+                pick = next(s for s in options if waiting[s["artist"]] == most)
+            else:
+                pick = options[0]
+            opener = False
             left.remove(pick)
             seq.append(pick)
         out.extend(seq)

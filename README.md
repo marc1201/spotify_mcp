@@ -75,7 +75,9 @@ A small rotation engine builds a 24-track playlist every morning from a stored s
 following six rules (no repeats from the last two days, caps on recently played tracks, a rested
 minimum, one new song a day until the end of 2026 and then weekly, equal distribution) plus the
 Candlelight structure: four movements of six, at most three tracks per artist, never the same
-artist twice in a row. The spec and rule definitions live in Marc's requirements doc; the picking
+artist twice in a row. Inside each movement the order changes every day (a shuffle seeded by
+rotation and date, so a dry run and the real run agree), and the first slot no position rule holds
+avoids the artists that opened the last 7 lists; `order: "source"` keeps the pool's order. The spec and rule definitions live in Marc's requirements doc; the picking
 algorithm is `rotation/engine.py`, a port of the reference `rotation_v2.py`.
 
 A second rotation is a seed plus a config: `rotation_seed(rotation="wehmut", playlist_ids=[...])`, then
@@ -101,7 +103,7 @@ after Spotify succeeded.
 | `rotation_seed` | import from playlists, movements spread evenly over each; `reset` wipes pool and history first |
 | `rotation_pool_set_lang`, `rotation_pool_enrich` | set the language of up to 100 tracks; look up missing release years, 50 per call, paced and one call at a time across rotations, stopping with `rate_limited` when Spotify blocks lookups |
 | `rotation_pool_update`, `rotation_delete` | change a track's movement, note or language; delete a whole rotation (two steps: the first call returns the confirm token). Reset and delete snapshot the database first (`data/rotation.<stamp>.<op>.bak.db`) and leave the rotation's playlists on Spotify, which retention then no longer tracks |
-| `rotation_config` | read or change the shape (track_count, movements, per_movement), period_days (1 daily, 7 weekly: gap rules count in periods), taste brief, name template (`{date}`, `{dd}.{mm}.`), artist cap, retention (days), pool floor, new-song schedule and `new_songs_per_run`, position rules such as first and last slot by Sade, `exclusive` (no song shared with another rotation's live list), `weekend_skip_movements`, `quarantine_playlist_id`, `pool_playlist_id`, and the caps per list `vintage_before`/`vintage_max` and `lang_max_pct` |
+| `rotation_config` | read or change the shape (track_count, movements, per_movement), period_days (1 daily, 7 weekly: gap rules count in periods), taste brief, name template (`{date}`, `{dd}.{mm}.`), artist cap, retention (days), pool floor, new-song schedule and `new_songs_per_run`, position rules such as first and last slot by Sade, `exclusive` (no song shared with another rotation's live list), `weekend_skip_movements`, `quarantine_playlist_id`, `pool_playlist_id`, the caps per list `vintage_before`/`vintage_max` and `lang_max_pct`, and `order` (`shuffle` or `source`) |
 
 Setup, once, from any chat with the connector: `rotation_seed` with the six volume playlist ids in
 order (Vol I first), then `rotation_pool_set_active(false)` for any track to leave out, then

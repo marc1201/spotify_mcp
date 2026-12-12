@@ -193,6 +193,35 @@ def test_order_separates_artists_and_keeps_movement_sequence():
     assert [s["move"] for s in out] == sorted(s["move"] for s in out)
 
 
+def test_order_shuffles_by_seed_and_varies_the_opener():
+    names = ["Jack Johnson", "Michael Kiwanuka", "Norah Jones", "Bright Eyes", "James Taylor"]
+    chosen = [dict(id=f"m{i}", artist=a, move=1, src_pos=i) for i, a in enumerate(names, 1)]
+    chosen.append(dict(id="m6", artist="Feist", move=1, src_pos=6))
+    chosen += [dict(id=f"n{i}", artist=f"Other {i}", move=2, src_pos=10 + i) for i in range(6)]
+    slot = {s["id"]: s["move"] for s in chosen}
+
+    def ids(**kw) -> list[str]:
+        return [s["id"] for s in engine.order(chosen, slot, **kw)]
+
+    source = ids()
+    assert source[:6] == ["m1", "m2", "m3", "m4", "m5", "m6"]  # no rng: source order, as before
+    days = [ids(rng=random.Random(f"wakeup:2026-12-{d:02d}:order")) for d in range(1, 15)]
+    assert days[0] == ids(rng=random.Random("wakeup:2026-12-01:order"))  # same seed, same order
+    assert all(set(d[:6]) == set(source[:6]) for d in days)  # each movement keeps its tracks
+    assert len({tuple(d) for d in days}) == 14
+    assert {d.index("m2") < d.index("m3") for d in days} == {True, False}  # the pair swaps
+
+    for d in range(1, 15):  # five of the six opened lately: the sixth opens, whatever the shuffle
+        out = engine.order(chosen, slot, rng=random.Random(f"x:{d}"), recent_openers=names)
+        assert out[0]["artist"] == "Feist"
+    lately = ["Feist", "Jack Johnson", "Feist", *names[1:]]  # all six did: the longest ago opens
+    out = engine.order(chosen, slot, rng=random.Random("y"), recent_openers=lately)
+    assert out[0]["artist"] == "James Taylor"
+    pins = {"m4": (1, 0)}  # a pinned first slot: the opener is the slot after it
+    out = engine.order(chosen, slot, pins, rng=random.Random("z"), recent_openers=names)
+    assert out[0]["id"] == "m4" and out[1]["artist"] == "Feist"
+
+
 def test_position_rules_pin_first_and_last_every_day():
     pool = build_pool()
     assert any(s["artist"] == "Sade" and s["move"] in (1, 2) for s in pool)

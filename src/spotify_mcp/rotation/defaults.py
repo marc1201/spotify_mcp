@@ -49,6 +49,9 @@ BASE: dict[str, Any] = {
     "vintage_before": None,
     "vintage_max": 1,
     "lang_max_pct": {},
+    # Order inside each movement: "shuffle", seeded by rotation and date so a dry run and the real
+    # run agree, with the opener's artist varied over the last 7 runs; or "source", pool order.
+    "order": "shuffle",
 }
 
 CANDLELIGHT_TASTE_BRIEF = """\
@@ -105,4 +108,5 @@ EDITABLE: tuple[str, ...] = (
     "vintage_before",
     "vintage_max",
     "lang_max_pct",
+    "order",
 )
