@@ -4,7 +4,9 @@ no FastMCP, so it stays a leaf module like errors.py.
 daily_tracks is the source of truth for everything play-related. A track's play count and last
 appearance are derived from it on every read (plus the count_offset a new song starts with), never
 cached, so force-regenerating or deactivating a track can never leave a stale counter. Dry runs
-are not stored. Dates are ISO strings in the rotation's time zone; timestamps are UTC ISO."""
+are not stored. Across rotations it is the play ledger of the global counts too, with list_plays
+for the hand-built lists counted by hand. Dates are ISO strings in the rotation's time zone;
+timestamps are UTC ISO."""
 
 from __future__ import annotations
 
@@ -90,6 +92,18 @@ CREATE TABLE IF NOT EXISTS library_index (
     PRIMARY KEY (playlist_id, track_id)
 );
 CREATE INDEX IF NOT EXISTS library_index_by_key ON library_index (norm_key);
+CREATE TABLE IF NOT EXISTS list_plays (    -- hand-built lists counted as plays (global counts)
+    playlist_id TEXT NOT NULL,
+    playlist_name TEXT NOT NULL,
+    play_date TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    track_id TEXT NOT NULL,
+    isrc TEXT,
+    title TEXT NOT NULL,
+    artists TEXT NOT NULL,               -- JSON list
+    counted_at TEXT NOT NULL,
+    PRIMARY KEY (playlist_id, position)
+);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -580,6 +594,81 @@ class Store:
             self._db.execute(
                 "UPDATE daily_runs SET playlist_removed_at=? WHERE rotation_id=? AND run_date=?",
                 (_now(), rotation_id, run_date),
+            )
+
+    # ---- across rotations (global counts) ----------------------------------
+
+    def all_pool_rows(self) -> list[Row]:
+        """The identity of every pool row of every rotation."""
+        rows = self._db.execute(
+            "SELECT rotation_id, track_id, uri, isrc, title, artists, primary_artist, active "
+            "FROM pool ORDER BY rotation_id, track_id"
+        ).fetchall()
+        return [self._pool_row(r) for r in rows]
+
+    def plays_between(self, start: str, end: str) -> list[Row]:
+        """One row per track on any rotation's dated list dated start..end (inclusive). Rows
+        outlive retention, vetoes and quarantine; a forced run replaces its date's rows."""
+        rows = self._db.execute(
+            "SELECT rotation_id, run_date, track_id FROM daily_tracks "
+            "WHERE run_date>=? AND run_date<=?",
+            (start, end),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_counted(self, playlist_id: str) -> Row | None:
+        """A counted hand-built list: its name, date and track count, or None."""
+        r = self._db.execute(
+            "SELECT playlist_name, play_date, COUNT(*) AS tracks FROM list_plays "
+            "WHERE playlist_id=? GROUP BY playlist_name, play_date",
+            (playlist_id,),
+        ).fetchone()
+        return dict(r) if r else None
+
+    def add_list_plays(
+        self, playlist_id: str, playlist_name: str, play_date: str, tracks: list[Row]
+    ) -> None:
+        """Count a hand-built list as played on play_date, in one transaction."""
+        now = _now()
+        with self._db:
+            self._db.executemany(
+                "INSERT INTO list_plays (playlist_id, playlist_name, play_date, position, "
+                "track_id, isrc, title, artists, counted_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        playlist_id,
+                        playlist_name,
+                        play_date,
+                        pos,
+                        t["track_id"],
+                        t.get("isrc"),
+                        t["title"],
+                        json.dumps(t["artists"]),
+                        now,
+                    )
+                    for pos, t in enumerate(tracks, 1)
+                ],
+            )
+
+    def list_plays_between(self, start: str, end: str) -> list[Row]:
+        rows = self._db.execute(
+            "SELECT playlist_name, play_date, track_id, isrc, title, artists FROM list_plays "
+            "WHERE play_date>=? AND play_date<=?",
+            (start, end),
+        ).fetchall()
+        return [{**dict(r), "artists": json.loads(r["artists"])} for r in rows]
+
+    def global_config(self) -> dict[str, Any]:
+        """The stored server-wide settings (defaults.GLOBAL fills the rest)."""
+        r = self._db.execute("SELECT value FROM meta WHERE key='global_config'").fetchone()
+        return json.loads(r["value"]) if r else {}
+
+    def put_global_config(self, config: dict[str, Any]) -> None:
+        with self._db:
+            self._db.execute(
+                "INSERT INTO meta (key, value) VALUES ('global_config', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(config),),
             )
 
     # ---- library index ------------------------------------------------------

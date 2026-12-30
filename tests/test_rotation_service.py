@@ -5,6 +5,7 @@ real runs are tested on fixed dates."""
 from __future__ import annotations
 
 import asyncio
+import collections
 import datetime as dt
 import random
 
@@ -914,6 +915,166 @@ def test_retention_by_count_keeps_the_newest_lists(svc):
         run(service.config("candlelight", retention_lists=0))
     cleared = run(service.config("candlelight", retention_lists=0, retention_days=14))["config"]
     assert cleared["retention_lists"] is None
+
+
+SHARED = {f"t{i:03d}" for i in range(1, 13)}  # the Candlelight songs that Wake-Up holds too
+
+
+def add_wakeup(service, client, own: int = 60, track_count: int = 10) -> None:
+    """A second rotation sharing 12 Candlelight songs by id and one (Song 30) by another id."""
+    alias = {**client.catalog["t030"], "id": "t4999", "uri": "spotify:track:t4999", "isrc": "A30"}
+    mine = [track(4000 + i, f"Wake Artist {i % 20}", f"Morning {i}") for i in range(own)]
+    items = [client.catalog[t] for t in sorted(SHARED)] + [alias] + mine
+    client.playlists["wake"] = {"name": "Wake-Up seed", "owner_id": ME, "items": items}
+    client.catalog.update({t["id"]: t for t in [alias, *mine]})
+    run(service.seed("wakeup", ["wake"]))
+    run(
+        service.config(
+            "wakeup",
+            track_count=track_count,
+            movements=1,
+            pool_floor=1,
+            new_song_daily_until="2020-01-01",
+        )
+    )
+
+
+def test_global_rest_holds_shared_songs_across_rotations(svc):
+    service, client, clock = svc
+    add_wakeup(service, client)
+    off = run(service.generate("wakeup", dry_run=True))
+    assert "global_rest" not in off["rule_report"]  # off means off
+    assert run(service.global_config())["config"] == {"global_rest_days": 0}
+    with pytest.raises(ToolError, match="global_rest_days must be 0-60"):
+        run(service.global_config(global_rest_days=61))
+    assert run(service.global_config(global_rest_days=9))["changed"] == ["global_rest_days"]
+    led = service._ledger(clock.day, 30)
+    assert led.group("wakeup", "t4999") == led.group("candlelight", "t030")  # another track id
+
+    pins = [{"position": i, "uri": f"spotify:track:t00{i}"} for i in (1, 2)]
+    c1 = run(service.generate("candlelight", pin=pins))
+    played = [t for t in c1["tracks"] if t["track_id"] in SHARED]
+    free = next(t for t in sorted(SHARED) if t not in {p["track_id"] for p in played})
+    w1 = run(service.generate("wakeup", pin=[{"position": 1, "uri": free}]))
+    why = {h["uri"]: h["reason"] for h in w1["held_back"]}
+    assert all(why[t["uri"]] == f"global rest: candlelight {START}" for t in played)
+    assert not {t["uri"] for t in played} & {t["uri"] for t in w1["tracks"]}
+    assert w1["rule_report"]["global_rest"] == {"days": 9, "held": len(played), "max_count_30d": 1}
+
+    clock.advance()  # Candlelight rests its own shared songs too, and Wake-Up's
+    c2 = run(service.generate("candlelight", dry_run=True))
+    why = {h["uri"]: h["reason"] for h in c2["held_back"]}
+    w1_shared = [t for t in w1["tracks"] if t["track_id"] in SHARED]
+    assert w1_shared and all(why[t["uri"]] == f"global rest: wakeup {START}" for t in w1_shared)
+    assert all(why[t["uri"]] == f"global rest: candlelight {START}" for t in played)
+    real = run(service.generate("candlelight"))
+    assert [t["track_id"] for t in real["tracks"]] == [t["track_id"] for t in c2["tracks"]]
+
+    # An explicit pin plays during the rest and is reported.
+    pin = [{"position": 1, "uri": played[0]["uri"]}]
+    pinned = run(service.generate("wakeup", dry_run=True, pin=pin))
+    assert pinned["tracks"][0]["uri"] == played[0]["uri"]
+    assert pinned["rule_report"]["global_rest"]["pinned"] == [played[0]["title"]]
+
+    # Dry runs write nothing; a forced run neither holds back its own list nor counts twice.
+    rows = "SELECT COUNT(*) FROM daily_tracks"
+    before = service._store._db.execute(rows).fetchone()[0]
+    w2 = run(service.generate("wakeup"))
+    again = run(service.generate("wakeup", force=True))
+    assert [t["track_id"] for t in again["tracks"]] == [t["track_id"] for t in w2["tracks"]]
+    assert service._store._db.execute(rows).fetchone()[0] == before + len(w2["tracks"])
+
+    # A swap keeps the song's count; switched off in all pools but one, it is free.
+    today = clock.day.isoformat()
+    led = service._ledger(clock.day, 30)
+    song = played[0]
+    count = len(led.plays(led.group("wakeup", song["track_id"]), "", today))
+    live = {**client.catalog[song["track_id"]], "id": "t4998", "uri": "spotify:track:t4998"}
+    client.catalog["t4998"] = {**live, "name": song["title"] + " - Live", "isrc": "LIVE"}
+    run(service.pool_replace("candlelight", song["uri"], "t4998"))
+    led = service._ledger(clock.day, 30)
+    assert led.group("candlelight", "t4998") == led.group("wakeup", song["track_id"])
+    assert count >= 1 and len(led.plays(led.group("candlelight", "t4998"), "", today)) == count
+    run(service.pool_set_active("wakeup", w1_shared[0]["uri"], False))
+    clock.advance()
+    nxt = run(service.generate("candlelight", dry_run=True))
+    assert w1_shared[0]["uri"] not in {
+        h["uri"] for h in nxt["held_back"] if h["reason"].startswith("global rest")
+    }
+
+
+def test_global_rest_spaces_shared_songs_and_keeps_lists_full(svc):
+    service, client, clock = svc
+    add_wakeup(service, client)
+    run(service.global_config(global_rest_days=9))
+    plays: dict[str, list[dt.date]] = collections.defaultdict(list)
+    for _ in range(90):
+        for rotation, size in (("candlelight", 24), ("wakeup", 10)):
+            res = run(service.generate(rotation))
+            assert len(res["tracks"]) == size, (rotation, clock.day, res["relaxations"])
+            for t in res["tracks"]:
+                if t["track_id"] in SHARED:
+                    plays[t["track_id"]].append(clock.day)
+        clock.advance()
+    assert len(plays) == len(SHARED)
+    for days in plays.values():
+        assert all((b - a).days >= 10 for a, b in zip(days, days[1:], strict=False)), days
+        late = [d for d in days if d >= START + dt.timedelta(days=30)]
+        assert all(sum(d <= x < d + dt.timedelta(days=30) for x in late) <= 3 for d in late)
+
+
+def test_global_counts_hand_built_lists_and_the_shared_fields(svc):
+    service, client, clock = svc
+    add_wakeup(service, client)
+    c1 = run(service.generate("candlelight", pin=[{"position": 1, "uri": "t001"}]))
+    song = c1["tracks"][0]
+    clock.advance()
+    run(service.generate("wakeup", pin=[{"position": 1, "uri": song["uri"]}]))
+    counts = run(service.global_counts(shared_only=True))
+    assert counts["shared_songs"] == 13 and counts["global_rest_days"] == 0
+    top = counts["songs"][0]
+    assert top["uri"] == song["uri"] and top["plays"] == {"candlelight": 1, "wakeup": 1}
+    assert top["total"] == 2 and top["last_play"] == {"date": clock.day.isoformat(), "by": "wakeup"}
+    assert top["pools"] == {"candlelight": "active", "wakeup": "active"} and "free_from" not in top
+    run(service.global_config(global_rest_days=9))
+    top = run(service.global_counts(limit=1))["songs"][0]
+    assert top["free_from"] == (clock.day + dt.timedelta(days=10)).isoformat()
+    with pytest.raises(ToolError, match="days must be 1-366"):
+        run(service.global_counts(days=0))
+
+    # A hand-built list counts once, on its date; rotation lists and others' lists are refused.
+    client.playlists["special"] = {
+        "name": "Candlelight #2",
+        "owner_id": ME,
+        "items": [client.catalog["t030"], client.catalog["t050"]],
+    }
+    with pytest.raises(ToolError, match="in the future"):
+        run(service.count_playlist("special", (clock.day + dt.timedelta(days=1)).isoformat()))
+    with pytest.raises(ToolError, match="you own"):
+        run(service.count_playlist("followed", START.isoformat()))
+    with pytest.raises(ToolError, match="dated list"):
+        run(service.count_playlist(c1["playlist_id"], START.isoformat()))
+    assert run(service.count_playlist("special", START.isoformat()))["tracks"] == 2
+    again = run(service.count_playlist("spotify:playlist:special", START.isoformat()))
+    assert again["counted"] is False and again["tracks"] == 2
+    led = service._ledger(clock.day, 30)
+    today = clock.day.isoformat()
+    assert (START.isoformat(), "Candlelight #2") in led.plays(
+        led.group("wakeup", "t4999"), "", today
+    )
+
+    # The informing fields: status, the pool list, pool_add and find_tracks.
+    st = run(service.status("wakeup"))
+    assert st["global"]["shared_songs"] == 13 and st["global"]["rest_days"] == 9
+    assert st["global"]["resting"] >= 1
+    listed = {r["uri"]: r for r in run(service.pool_list("wakeup"))}
+    assert listed[song["uri"]]["shared"] and listed[song["uri"]]["global_count_30d"] == 2
+    other = next(t for t in c1["tracks"] if t["track_id"] not in SHARED | {"t030"})
+    added = run(service.pool_add("wakeup", other["uri"], 1, "fits", allow_owned=True))
+    assert added["other_pools"] == ["candlelight"] and added["global_count_30d"] == 1
+    query = {"title": other["title"], "artist": other["artist"]}
+    match = run(service.find_tracks([query], rotation="wakeup"))["results"][0]["match"]
+    assert match["other_pools"] == ["candlelight"] and match["global_count_30d"] == 1
 
 
 def test_retention_counts_days_and_keeps_newest(svc):

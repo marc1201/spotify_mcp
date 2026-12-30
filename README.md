@@ -41,7 +41,7 @@ claude.ai ──OAuth(DCR+PKCE)──▶ mcp.example.com/mcp ──OAuthProxy─
 
 - **Server:** Python + FastMCP (`>=2.14,<3`), uvicorn on a unix socket from systemd on the VPS, or
   on `127.0.0.1:8080` off the box. Either way it is reachable only through the tunnel.
-- **59 tools:** playback, queue, devices, search/lookup, playlists, library, follow, profile, top items,
+- **62 tools:** playback, queue, devices, search/lookup, playlists, library, follow, profile, top items,
   and the daily rotation (below).
 - **Regime auto-detect:** Spotify's 2026 dev-mode split (FULL vs RESTRICTED endpoint sets) is detected
   on first authenticated call; library/follow/playlist paths route automatically. FULL-only tools
@@ -107,6 +107,11 @@ after Spotify succeeded.
 | `rotation_pool_replace` | swap a track's recording for another of the same song (a live take for the studio one): play history, movement, note, language and state stay; dated lists already on Spotify keep the old recording until retention, and either counts as present there |
 | `rotation_pool_update`, `rotation_delete` | change a track's movement, note or language; delete a whole rotation (two steps: the first call returns the confirm token). Reset and delete snapshot the database first (`data/rotation.<stamp>.<op>.bak.db`) and leave the rotation's playlists on Spotify, which retention then no longer tracks |
 | `rotation_config` | read or change the shape (track_count, movements, per_movement), period_days (1 daily, 7 weekly: gap rules count in periods), the gap rules (`exclude_periods`: R1's rest window, default 2; `cap_3_4_pct` and `cap_3_5_pct`: R2 and R3 on the two and three periods after it; `min_fresh_pct` and `rested_periods`: R4, at least that share unplayed for that many periods, default 20% and 8), taste brief, name template (`{date}`, `{dd}.{mm}.`), artist cap, retention (`retention_days`, or `retention_lists`: the newest N lists), pool floor, new-song schedule and `new_songs_per_run`, position rules such as first and last slot by Sade, `exclusive` (no song shared with another rotation's live list), `weekend_skip_movements`, `quarantine_playlist_id`, `pool_playlist_id`, the caps per list `vintage_before`/`vintage_max` and `lang_max_pct`, and `order` (`shuffle` or `source`) |
+| `rotation_global_config`, `rotation_global_counts`, `rotation_count_playlist` | server-wide, for songs in two or more pools: `global_rest_days` (default 0, off) rests such a song after any rotation's list held it, before any rotation picks it again (held back as `global rest: <rotation> <date>`; a pin overrides it); every song's plays across rotations with its pools, last play and the day it is free again (store only, no Spotify call); count a hand-built list once as played on a date. One song is one track id, ISRC, or title plus one artist, so pools holding different ids of it share one count |
+
+The global counts need no ledger of their own: `daily_tracks` already holds one row per track on
+every real run's list, kept through retention, vetoes and quarantine, replaced by a forced run
+and never written by a dry run. A rotation reset or delete takes its plays out of the counts too.
 
 Setup, once, from any chat with the connector: `rotation_seed` with the six volume playlist ids in
 order (Vol I first), then `rotation_pool_set_active(false)` for any track to leave out, then

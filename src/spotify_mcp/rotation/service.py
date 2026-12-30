@@ -15,7 +15,6 @@ import logging
 import random
 import re
 import sqlite3
-import unicodedata
 from collections import Counter
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -24,7 +23,8 @@ from zoneinfo import ZoneInfo
 from fastmcp.exceptions import ToolError
 
 from ..client import RateLimitedError, SpotifyClient, _api, get_client, parse_id
-from . import defaults, engine
+from . import defaults, engine, songs
+from .songs import norm_key, same_song
 from .store import Store, get_store
 
 log = logging.getLogger("spotify_mcp")
@@ -49,6 +49,10 @@ PERIOD_DAYS_MAX = 31
 GAP_PERIODS_MAX = 52  # exclude_periods and rested_periods
 RETENTION_DAYS_MAX = 366
 RETENTION_LISTS_MAX = 60
+COUNT_DAYS = 30  # the global count: plays across rotations in this many days
+GLOBAL_REST_MAX = 60
+COUNTS_DAYS_MAX = 366
+COUNTS_LIMIT_MAX = 1000
 NEW_SONG_EVERY_DAYS_MAX = 366
 POOL_FLOOR_MAX = 5000
 NEW_SONGS_MAX = 10
@@ -83,20 +87,6 @@ def release_year(release_date: str | None) -> int:
     """The year of an album release date ('1985-07-16', '1985-07' or '1985'); 0 when unknown."""
     head = (release_date or "")[:4]
     return int(head) if head.isdigit() else 0
-
-
-def norm_text(s: str) -> str:
-    """A title or artist name reduced to plain lowercase words, without bracketed or ' - ' suffixes:
-    remasters, live takes and feat. credits compare equal."""
-    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
-    s = re.sub(r"\s*[(\[].*?[)\]]", "", s)  # (feat. X), [Remastered]
-    s = re.sub(r"\s+-\s+.*$", "", s)  # " - Remastered 2021", " - uncut"
-    return re.sub(r"[^a-z0-9]+", " ", s).strip()
-
-
-def norm_key(title: str, artist: str) -> str:
-    """Normalized 'title|primary artist' so remasters, relinked ids and feat. credits still match."""
-    return f"{norm_text(title)}|{norm_text(artist)}"
 
 
 def recording_fields(track: Json, artists: list[str], key: str) -> Json:
@@ -400,15 +390,20 @@ class RotationService:
                 return out
             offset += PAGE
 
-    async def _owned_playlist_id(self, value: Any, what: str) -> str | None:
-        """A playlist id for the config: '' clears it; anything else must be a playlist you own."""
+    async def _owned_playlist(self, value: Any, what: str) -> tuple[str, Json] | None:
+        """(id, playlist) for a playlist you own; '' gives None; anything else is refused."""
         if not str(value).strip():
             return None
         pid = parse_id(str(value))
         pl = await self._client.get_playlist(pid)
         if not pl or pl.get("owner_id") != (await self._client.me())["id"]:
             raise ToolError(f"{what} must be a playlist you own")
-        return pid
+        return pid, pl
+
+    async def _owned_playlist_id(self, value: Any, what: str) -> str | None:
+        """A playlist id for the config: '' clears it; anything else must be a playlist you own."""
+        found = await self._owned_playlist(value, what)
+        return found[0] if found else None
 
     async def _removed_by_user(
         self, rotation: str, active: dict[str, Json]
@@ -632,6 +627,75 @@ class RotationService:
             return f"pool playlist: {exc}"
         return None
 
+    # ---- across rotations ---------------------------------------------------
+
+    def _global_cfg(self) -> Json:
+        return {**defaults.GLOBAL, **self._store.global_config()}
+
+    def _global_today(self) -> dt.date:
+        """Today for the server-wide tools: list dates count in the rotations' time zone."""
+        return self._now(ZoneInfo(defaults.BASE["timezone"])).date()
+
+    def _ledger(self, day: dt.date, days: int, probes: Sequence[Json] = ()) -> songs.Ledger:
+        """Every pool's songs with their plays in the `days` days that end with `day`: the
+        rotations' dated lists and the counted hand-built lists. probes: tracks to look up."""
+        start, end = self._since(day, days), day.isoformat()
+        return songs.Ledger(
+            self._store.all_pool_rows(),
+            self._store.plays_between(start, end),
+            self._store.list_plays_between(start, end),
+            probes,
+        )
+
+    @staticmethod
+    def _since(day: dt.date, days: int) -> str:
+        """The first date of the `days` days that end with `day`."""
+        return (day - dt.timedelta(days=days - 1)).isoformat()
+
+    @staticmethod
+    def _probe(track: Json) -> Json:
+        """A Spotify track as a song entry, for a ledger lookup."""
+        return {
+            "track_id": track.get("id"),
+            "isrc": track.get("isrc"),
+            "title": track.get("name") or "",
+            "artists": track.get("artists") or [],
+        }
+
+    def _global_rest(
+        self,
+        ledger: songs.Ledger,
+        rotation: str,
+        day: dt.date,
+        pool: list[Json],
+        held: dict[str, str],
+        pinned: set[str],
+        rest_days: int,
+    ) -> Json:
+        """Hold back each shared song of this pool that a dated list of any rotation, this one
+        included, held in the last rest_days days or today. This run's own date does not count,
+        so a forced run never holds back its own list. A pin plays anyway and is reported."""
+        since, d = self._since(day, rest_days + 1), day.isoformat()
+        n, pinned_in_rest = 0, []
+        for r in pool:
+            tid = r["track_id"]
+            song = ledger.group(rotation, tid)
+            if tid in held or not ledger.shared(song):
+                continue
+            last = ledger.plays(song, since, d, skip=(rotation, d))
+            if not last:
+                continue
+            if tid in pinned:
+                pinned_in_rest.append(r["title"])
+                continue
+            # Never "on the ...": the scheduled tasks print every reason that starts so.
+            held[tid] = f"global rest: {last[0][1]} {last[0][0]}"[:NOTE_MAX]
+            n += 1
+        out: Json = {"days": rest_days, "held": n}
+        if pinned_in_rest:
+            out["pinned"] = pinned_in_rest
+        return out
+
     def _description(self, report: Json, new_today: list[Json]) -> str:
         r2, r3, r4 = report["R2_gap_3_4"], report["R3_gap_3_5"], report["R4_rested"]
         parts = [
@@ -704,7 +768,18 @@ class RotationService:
         )
         per_artist = Counter(r["primary_artist"] for r in active)
         cap = cfg["max_pool_tracks_per_artist"]
+        rest_days = self._global_cfg()["global_rest_days"]
+        ledger = self._ledger(day, rest_days + 1)
+        shared = [r for r in active if ledger.shared(ledger.group(rotation, r["track_id"]))]
+        since, d = self._since(day, rest_days + 1), day.isoformat()
+        resting = sum(
+            1
+            for r in shared
+            if rest_days
+            and ledger.plays(ledger.group(rotation, r["track_id"]), since, d, (rotation, d))
+        )
         return {
+            "global": {"rest_days": rest_days, "shared_songs": len(shared), "resting": resting},
             "rotation": rotation,
             "date": day.isoformat(),
             "pool": {"active": len(active), "inactive": len(pool) - len(active)},
@@ -799,14 +874,25 @@ class RotationService:
         if cfg is not None:
             await self._ensure_library_index(cfg, refresh=False)
             live = self._live_index(rotation)
-        out = []
-        for (title, artist), tracks in zip(wanted, results, strict=True):
-            key = norm_key(title, artist)
-            exact = [
+        exacts = [
+            [
                 t
                 for t in tracks
-                if any(norm_key(t.get("name") or "", a) == key for a in t.get("artists") or [])
+                if any(
+                    norm_key(t.get("name") or "", a) == norm_key(title, artist)
+                    for a in t.get("artists") or []
+                )
             ]
+            for (title, artist), tracks in zip(wanted, results, strict=True)
+        ]
+        found_at = [i for i, e in enumerate(exacts) if e]
+        day = self._today(cfg) if cfg else self._global_today()
+        ledger = self._ledger(day, COUNT_DAYS, [self._probe(exacts[i][0]) for i in found_at])
+        probe_of = {i: n for n, i in enumerate(found_at)}
+        month, d = self._since(day, COUNT_DAYS), day.isoformat()
+        out = []
+        for i, ((title, artist), tracks) in enumerate(zip(wanted, results, strict=True)):
+            exact = exacts[i]
             row: Json = {"query": {"title": title, "artist": artist}}
             if exact:
                 row["match"] = self._found(exact[0])
@@ -818,6 +904,9 @@ class RotationService:
                         playlists=chk["playlists"],
                         on_live_lists=chk["on_live_lists"],
                     )
+                song = ledger.probe(probe_of[i])  # informs only, refuses nothing
+                row["match"]["other_pools"] = sorted(p for p in ledger.pools(song) if p != rotation)
+                row["match"]["global_count_30d"] = len(ledger.plays(song, month, d))
             else:
                 row["match"] = None
                 row["candidates"] = [self._found(t) for t in tracks[:3]]
@@ -890,6 +979,11 @@ class RotationService:
             self._store.add_event(rotation, track["id"], "added", actor, note)
             log.info("rotation %s: added %s - %s (%s)", rotation, artists[0], track["name"], actor)
             out = {**row, "play_count": row["count_offset"], "last_played": None}
+            day = self._today(cfg)
+            ledger = self._ledger(day, COUNT_DAYS)
+            song = ledger.group(rotation, track["id"])
+            out["other_pools"] = sorted(p for p in ledger.pools(song) if p != rotation)
+            out["global_count_30d"] = len(ledger.plays(song, self._since(day, COUNT_DAYS), today))
             if cfg["pool_playlist_id"]:
                 err = await self._sync_pool_playlist(cfg, add=[track["uri"]])
                 out["pool_playlist"] = err or "added"
@@ -1008,6 +1102,13 @@ class RotationService:
         period = cfg["period_days"]
         rng = random.Random(f"{rotation}:{d}")  # same seed => dry run and real run agree
         pins = self._run_pins(cfg, day, by_id, held, pin or [])
+        # The global rest comes after the pins were checked, so a pin can override it.
+        rest_days = self._global_cfg()["global_rest_days"]
+        ledger, rest = None, None
+        if rest_days:
+            ledger = self._ledger(day, max(rest_days + 1, COUNT_DAYS))
+            pinned_ids = {p["track_id"] for p in pins}
+            rest = self._global_rest(ledger, rotation, day, pool, held, pinned_ids, rest_days)
         pinned_at = {p["position"] for p in pins}
         rules = [r for r in cfg.get("position_rules") or [] if r["position"] not in pinned_at]
         rules += pins
@@ -1070,6 +1171,19 @@ class RotationService:
         }
         if skip:
             report["skipped_movements"] = skip
+        if ledger is not None and rest is not None:
+            month = self._since(day, COUNT_DAYS)
+            rest["max_count_30d"] = max(  # this list included
+                (
+                    len(
+                        ledger.plays(ledger.group(rotation, t["track_id"]), month, d, (rotation, d))
+                    )
+                    + 1
+                    for t in tracks
+                ),
+                default=0,
+            )
+            report["global_rest"] = rest
         if cfg["lang_max_pct"]:
             report["languages"] = sel.report["languages"]
         if cfg["vintage_before"]:
@@ -1249,7 +1363,7 @@ class RotationService:
     async def pool_list(
         self, rotation: str, active_only: bool = True, sort: str = "count"
     ) -> list[Json]:
-        self._cfg(rotation)
+        today = self._today(self._cfg(rotation))
         keys = {
             "count": lambda r: (r["play_count"], r["last_played"] or "", r["title"]),
             "last_played": lambda r: (r["last_played"] or "", r["play_count"], r["title"]),
@@ -1260,21 +1374,28 @@ class RotationService:
         rows = sorted(
             self._pool_view(rotation, before=None, active_only=active_only), key=keys[sort]
         )
-        return [
-            {
-                "uri": r["uri"],
-                "title": r["title"],
-                "artist": r["primary_artist"],
-                "movement": r["movement"],
-                "source": r["source"],
-                "active": r["active"],
-                "play_count": r["play_count"],
-                "last_played": r["last_played"],
-                "added_on": r["added_on"],
-                "note": r["note"],
-            }
-            for r in rows
-        ]
+        ledger = self._ledger(today, COUNT_DAYS)
+        month, d = self._since(today, COUNT_DAYS), today.isoformat()
+        out = []
+        for r in rows:
+            song = ledger.group(rotation, r["track_id"])
+            out.append(
+                {
+                    "uri": r["uri"],
+                    "title": r["title"],
+                    "artist": r["primary_artist"],
+                    "movement": r["movement"],
+                    "source": r["source"],
+                    "active": r["active"],
+                    "play_count": r["play_count"],
+                    "last_played": r["last_played"],
+                    "added_on": r["added_on"],
+                    "note": r["note"],
+                    "shared": ledger.shared(song),
+                    "global_count_30d": len(ledger.plays(song, month, d)),
+                }
+            )
+        return out
 
     @_boundary
     async def history(self, rotation: str, days: int = 14) -> list[Json]:
@@ -1480,8 +1601,7 @@ class RotationService:
                     f"already in the pool as {dup['primary_artist']} - {dup['title']} "
                     f"({dup['source']}, {state})"
                 )
-            same_artist = {norm_text(a) for a in artists} & {norm_text(a) for a in row["artists"]}
-            if norm_text(track["name"]) != norm_text(row["title"]) or not same_artist:
+            if not same_song({"title": track["name"], "artists": artists}, row):
                 raise ToolError(
                     f"{artists[0]} - {track['name']} is not a recording of "
                     f"{row['primary_artist']} - {row['title']}: the title and one artist must "
@@ -1615,6 +1735,135 @@ class RotationService:
                 "rows": rows,
                 "snapshot": snapshot,
                 "note": "playlists on Spotify were not touched",
+            }
+
+    @_boundary
+    async def global_config(self, global_rest_days: int | None = None) -> Json:
+        """Read or change the server-wide settings. Held with the generate lock, so a run sees
+        one setting from start to end."""
+        async with self._generate_lock:
+            cfg = self._global_cfg()
+            changed = []
+            if global_rest_days is not None:
+                v = global_rest_days
+                if not is_int(v) or not 0 <= v <= GLOBAL_REST_MAX:
+                    raise ToolError(f"global_rest_days must be 0-{GLOBAL_REST_MAX}; 0 turns it off")
+                if v != cfg["global_rest_days"]:
+                    self._store.put_global_config(
+                        {**self._store.global_config(), "global_rest_days": v}
+                    )
+                    cfg["global_rest_days"] = v
+                    changed.append("global_rest_days")
+                    log.info("rotation: global_rest_days set to %d", v)
+            return {"config": cfg, "changed": changed}
+
+    @_boundary
+    async def global_counts(
+        self, days: int = COUNT_DAYS, shared_only: bool = False, limit: int = 100
+    ) -> Json:
+        """Every pool song with its plays across rotations: no Spotify call, the store only."""
+        if not is_int(days) or not 1 <= days <= COUNTS_DAYS_MAX:
+            raise ToolError(f"days must be 1-{COUNTS_DAYS_MAX}")
+        if not is_int(limit) or not 1 <= limit <= COUNTS_LIMIT_MAX:
+            raise ToolError(f"limit must be 1-{COUNTS_LIMIT_MAX}")
+        today = self._global_today()
+        rest_days = self._global_cfg()["global_rest_days"]
+        ledger = self._ledger(today, max(days, rest_days + 1))
+        start, rest_since, d = (
+            self._since(today, days),
+            self._since(today, rest_days + 1),
+            today.isoformat(),
+        )
+        out: list[Json] = []
+        everyone = ledger.songs()
+        for song in everyone:
+            shared = ledger.shared(song)
+            if shared_only and not shared:
+                continue
+            rows = ledger.rows(song)
+            head = next((r for r in rows if r["active"]), rows[0])
+            plays = ledger.plays(song, start, d)
+            seen = ledger.plays(song, "", d)  # also before the window, for the rest
+            entry: Json = {
+                "title": head["title"],
+                "artist": head["primary_artist"],
+                "uri": head["uri"],
+                "pools": {
+                    p: "active" if on else "off" for p, on in sorted(ledger.pools(song).items())
+                },
+                "shared": shared,
+                "plays": dict(sorted(Counter(by for _, by in plays).items())),
+                "total": len(plays),
+                "last_play": {"date": seen[0][0], "by": seen[0][1]} if seen else None,
+            }
+            if rest_days and shared and seen and seen[0][0] >= rest_since:
+                free = dt.date.fromisoformat(seen[0][0]) + dt.timedelta(days=rest_days + 1)
+                entry["resting_until"] = (free - dt.timedelta(days=1)).isoformat()
+                entry["free_from"] = free.isoformat()
+            out.append(entry)
+        out.sort(key=lambda e: e["title"])
+        out.sort(key=lambda e: (e["total"], (e["last_play"] or {}).get("date", "")), reverse=True)
+        return {
+            "date": d,
+            "days": days,
+            "global_rest_days": rest_days,
+            "songs_in_pools": len(everyone),
+            "shared_songs": sum(1 for s in everyone if ledger.shared(s)),
+            "resting": sum(1 for e in out if "free_from" in e),
+            "songs": out[:limit],
+        }
+
+    @_boundary
+    async def count_playlist(self, playlist_id: str, date: str) -> Json:
+        """Count a hand-built list of yours as played on `date`, once: every track on it gets one
+        play in the global counts. A rotation's dated list is counted by its run already."""
+        async with self._generate_lock:
+            today = self._global_today()
+            try:
+                day = dt.date.fromisoformat(str(date))
+            except ValueError:
+                raise ToolError(f"date must be YYYY-MM-DD, got {str(date)[:ECHO_MAX]!r}") from None
+            if day > today:
+                raise ToolError(f"{day} is in the future: count a list once it was played")
+            if not str(playlist_id).strip():
+                raise ToolError("pass the id of a hand-built playlist of yours")
+            pid = parse_id(str(playlist_id))
+            if self._store.is_run_playlist(pid):
+                raise ToolError("that is a rotation's dated list: its run counts it already")
+            done = self._store.list_counted(pid)
+            if done:
+                return {
+                    "counted": False,
+                    "playlist": done["playlist_name"],
+                    "date": done["play_date"],
+                    "tracks": done["tracks"],
+                    "note": "this list is counted already; nothing changed",
+                }
+            _, pl = await self._owned_playlist(pid, "playlist_id") or (pid, {})
+            items = await self._all_playlist_items(pid)
+            tracks = []
+            for item in items:
+                t = item.get("item") or {}
+                if t.get("id") and t.get("name"):
+                    tracks.append(
+                        {
+                            "track_id": t["id"],
+                            "isrc": t.get("isrc"),
+                            "title": t["name"],
+                            "artists": t.get("artists") or [],
+                        }
+                    )
+            if not tracks:
+                raise ToolError("the playlist holds no track to count")
+            name = str(pl.get("name") or pid)[:ECHO_MAX]
+            self._store.add_list_plays(pid, name, day.isoformat(), tracks)
+            log.info("rotation: counted %s, %d tracks, as played on %s", pid, len(tracks), day)
+            return {
+                "counted": True,
+                "playlist": name,
+                "date": day.isoformat(),
+                "tracks": len(tracks),
+                "skipped": len(items) - len(tracks),
             }
 
     @_boundary

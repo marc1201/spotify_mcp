@@ -44,7 +44,7 @@ From the repository root. There is no Actions workflow, so the local run is the 
 
 1. `.venv/bin/ruff check src tests scripts`
 2. `.venv/bin/ruff format --check src tests scripts`
-3. Tool registration, which prints the tool count (59 today):
+3. Tool registration, which prints the tool count (62 today):
    `.venv/bin/python -c 'import asyncio; from fastmcp import FastMCP; from spotify_mcp.tools import register_all; m = FastMCP("qa"); register_all(m); print(len(asyncio.run(m.get_tools())))'`
 4. `.venv/bin/pytest -q`
 5. Only when `server.py`, `auth.py`, `settings.py` or `client.py` changed: start the server with
@@ -119,6 +119,8 @@ A change to the tool surface bumps the version in `pyproject.toml` and `__versio
   `scripts/secrets.sh`.
 - Rotation: `tools/rotation.py` stays thin and calls `rotation/service.py` (operations, dates,
   naming, retention), which uses `rotation/store.py` (all SQL, no Spotify or FastMCP import),
-  `rotation/engine.py` (pure selection, no I/O) and `SpotifyClient` for every Spotify call.
+  `rotation/engine.py` (pure selection, no I/O), `rotation/songs.py` (pure: which entries are
+  one song, `norm_text` and `norm_key`, and each song's plays across rotations) and
+  `SpotifyClient` for every Spotify call.
 - The small FULL-versus-RESTRICTED `if` in the library and follow methods is the documented pattern,
   not duplication.

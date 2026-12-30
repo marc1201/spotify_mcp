@@ -58,6 +58,13 @@ BASE: dict[str, Any] = {
     "order": "shuffle",
 }
 
+# Server-wide settings (rotation_global_config), the same for every rotation.
+GLOBAL: dict[str, Any] = {
+    # A song active in two or more pools rests this many days after any rotation's dated list
+    # held it, before any rotation picks it again (9: back on day 10 at the earliest); 0 is off.
+    "global_rest_days": 0,
+}
+
 CANDLELIGHT_TASTE_BRIEF = """\
 Closer by Candlelight: slow-burn intimate music, four movements (first spark, drawing in, deep heat, afterglow).
 Lanes: Sade-style soul; quiet storm and classic soul (Marvin Gaye, Teddy Pendergrass, Anita Baker, Barry White,

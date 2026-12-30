@@ -17,7 +17,9 @@ def register(mcp: FastMCP) -> None:
         above 0, new_song_reason, days_since_last_new), play-count
         min/max/spread, tracks per artist and artists_at_cap (skip those when picking a new song),
         languages of the active pool ('?' = not set), release_years_missing, the last run's
-        relaxations, and the taste_brief to pick new songs by."""
+        relaxations, and the taste_brief to pick new songs by. global: the server-wide
+        rest_days, how many active songs this pool shares with another pool, and how many of
+        them rest today."""
         return await get_service().status(rotation, date)
 
     @mcp.tool
@@ -38,8 +40,10 @@ def register(mcp: FastMCP) -> None:
         match is the first result with the same title and artist (remaster and feat. suffixes
         ignored), alternatives are the other exact matches (pick the original album version), and
         with no exact match, candidates are the top results. Each match carries uri, album and
-        release_date. With a rotation, each match also says in_pool, the owned playlists that
-        hold it, and on_live_lists (other rotations' live dated lists). Use it to build or extend
+        release_date, other_pools (the rotations whose pool holds the song) and
+        global_count_30d (its plays across rotations). With a rotation, each match also says
+        in_pool, the owned playlists that hold it, and on_live_lists (other rotations' live
+        dated lists). Use it to build or extend
         a pool instead of one search per song."""
         return await get_service().find_tracks(queries, rotation=rotation, market=market)
 
@@ -59,6 +63,7 @@ def register(mcp: FastMCP) -> None:
         (unless allow_owned) and names where it was found. debut=true puts it in today's playlist,
         or in the rotation's next run if it has none today; debut=false keeps it out of today's
         list and lets it join from the next day. It starts at the pool's lowest play count.
+        The result names other_pools holding the song and its global_count_30d, to inform only.
         lang: the language of the lyrics as an ISO 639-1 code ('en', 'fr'), for lang_max_pct; the
         release year is stored from Spotify. actor: who decided (e.g. scheduled-task)."""
         return await get_service().pool_add(
@@ -86,7 +91,9 @@ def register(mcp: FastMCP) -> None:
         id/url, `public` as Spotify reports it (Spotify ignores the private flag for API-created
         playlists, so it is public unless made private in the app), the tracks in order with
         movement, bucket and gap, the rule report, any relaxations, and held_back (tracks kept
-        out of this run, with the reason). A second call for the same date returns the existing
+        out of this run, with the reason; "global rest: <rotation or list> <date>" for a shared
+        song resting under rotation_global_config, counted in rule_report.global_rest with
+        the list's highest global count). A second call for the same date returns the existing
         run unless force=true, which refills that date's playlist (same link; a new one only if
         it is gone) and replaces the date's records. dry_run=true only
         picks. For this run only, without touching the pool: exclude = track uris to leave out;
@@ -111,7 +118,8 @@ def register(mcp: FastMCP) -> None:
     async def rotation_pool_list(
         rotation: str = "candlelight", active_only: bool = True, sort: str = "count"
     ) -> list:
-        """The pool with play_count and last_played per track. sort: count (least played first),
+        """The pool with play_count and last_played per track (this rotation), shared (active in
+        another pool too) and global_count_30d (plays across rotations). sort: count (least played first),
         last_played, or movement."""
         return await get_service().pool_list(rotation, active_only=active_only, sort=sort)
 
@@ -294,3 +302,35 @@ def register(mcp: FastMCP) -> None:
             min_fresh_pct=min_fresh_pct,
             retention_lists=retention_lists,
         )
+
+    @mcp.tool
+    async def rotation_global_config(global_rest_days: int | None = None) -> dict:
+        """Read or change the server-wide rotation settings, the same for every rotation.
+        global_rest_days: a song active in two or more pools rests this many days after any
+        rotation's dated list held it, whichever rotation played it, before any rotation picks
+        it again (9: back on day 10 at the earliest; at most 3 plays in 30 days). 0, the
+        default, turns it off. It comes on top of each rotation's own rules and is never
+        relaxed: a pool that runs short gives a shorter list. An explicit pin plays anyway and
+        is reported; artist position rules respect the rest. Songs in one pool are not
+        affected. Changes apply from the next run."""
+        return await get_service().global_config(global_rest_days=global_rest_days)
+
+    @mcp.tool
+    async def rotation_global_counts(
+        days: int = 30, shared_only: bool = False, limit: int = 100
+    ) -> dict:
+        """Every pool song with its plays across all rotations in the last `days` days (one play
+        = placed on a dated list, or on a counted hand-built list): the pools holding it (active
+        or off), plays per rotation or list, total, last_play, and for a resting shared song
+        resting_until and free_from. One song even where pools hold different track ids of it
+        (same id, ISRC, or title plus one artist). Most played first; shared_only lists the
+        songs active in two or more pools. Reads the store only, no Spotify calls."""
+        return await get_service().global_counts(days=days, shared_only=shared_only, limit=limit)
+
+    @mcp.tool
+    async def rotation_count_playlist(playlist_id: str, date: str) -> dict:
+        """Count a hand-built playlist of yours in the global counts as played on `date`
+        (YYYY-MM-DD, not in the future): each track on it gets one play, which the global rest
+        and rotation_global_counts see. A second call for the same playlist changes nothing. A
+        rotation's dated list is refused: its run counts it already."""
+        return await get_service().count_playlist(playlist_id, date)
