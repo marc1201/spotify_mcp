@@ -53,6 +53,7 @@ COUNT_DAYS = 30  # the global count: plays across rotations in this many days
 GLOBAL_REST_MAX = 60
 COUNTS_DAYS_MAX = 366
 COUNTS_LIMIT_MAX = 1000
+LIST_TRACKS_MAX = 200  # tracks of one counted hand-built list
 NEW_SONG_EVERY_DAYS_MAX = 366
 POOL_FLOOR_MAX = 5000
 NEW_SONGS_MAX = 10
@@ -81,6 +82,12 @@ TOKEN_FORMAT = {"dd": "%d", "mm": "%m", "yy": "%y", "yyyy": "%Y"}
 def is_int(value: Any) -> bool:
     """A real integer: bool is an int in Python, but never a valid count or number here."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def plain_text(text: str, limit: int) -> str:
+    """Text from Spotify as one plain line: every control character and every run of whitespace
+    becomes one space, cut to `limit`."""
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())[:limit]
 
 
 def release_year(release_date: str | None) -> int:
@@ -1816,55 +1823,67 @@ class RotationService:
     @_boundary
     async def count_playlist(self, playlist_id: str, date: str) -> Json:
         """Count a hand-built list of yours as played on `date`, once: every track on it gets one
-        play in the global counts. A rotation's dated list is counted by its run already."""
-        async with self._generate_lock:
-            today = self._global_today()
-            try:
-                day = dt.date.fromisoformat(str(date))
-            except ValueError:
-                raise ToolError(f"date must be YYYY-MM-DD, got {str(date)[:ECHO_MAX]!r}") from None
-            if day > today:
-                raise ToolError(f"{day} is in the future: count a list once it was played")
-            if not str(playlist_id).strip():
-                raise ToolError("pass the id of a hand-built playlist of yours")
-            pid = parse_id(str(playlist_id))
-            if self._store.is_run_playlist(pid):
-                raise ToolError("that is a rotation's dated list: its run counts it already")
-            done = self._store.list_counted(pid)
-            if done:
-                return {
-                    "counted": False,
-                    "playlist": done["playlist_name"],
-                    "date": done["play_date"],
-                    "tracks": done["tracks"],
-                    "note": "this list is counted already; nothing changed",
-                }
-            _, pl = await self._owned_playlist(pid, "playlist_id") or (pid, {})
-            items = await self._all_playlist_items(pid)
-            tracks = []
-            for item in items:
-                t = item.get("item") or {}
-                if t.get("id") and t.get("name"):
-                    tracks.append(
-                        {
-                            "track_id": t["id"],
-                            "isrc": t.get("isrc"),
-                            "title": t["name"],
-                            "artists": t.get("artists") or [],
-                        }
-                    )
-            if not tracks:
-                raise ToolError("the playlist holds no track to count")
-            name = str(pl.get("name") or pid)[:ECHO_MAX]
-            self._store.add_list_plays(pid, name, day.isoformat(), tracks)
-            log.info("rotation: counted %s, %d tracks, as played on %s", pid, len(tracks), day)
+        play in the global counts. A rotation's dated list is counted by its run already. Spotify
+        is read before the generate lock is taken, so a slow read never holds up a run."""
+        today = self._global_today()
+        try:
+            day = dt.date.fromisoformat(str(date))
+        except ValueError:
+            raise ToolError(f"date must be YYYY-MM-DD, got {str(date)[:ECHO_MAX]!r}") from None
+        if day > today:
+            raise ToolError(f"{day} is in the future: count a list once it was played")
+        if not str(playlist_id).strip():
+            raise ToolError("pass the id of a hand-built playlist of yours")
+        pid = parse_id(str(playlist_id))
+        if self._store.is_run_playlist(pid):
+            raise ToolError("that is a rotation's dated list: its run counts it already")
+
+        def already(done: Json) -> Json:
             return {
-                "counted": True,
-                "playlist": name,
-                "date": day.isoformat(),
-                "tracks": len(tracks),
-                "skipped": len(items) - len(tracks),
+                "counted": False,
+                "playlist": done["playlist_name"],
+                "date": done["play_date"],
+                "tracks": done["tracks"],
+                "note": "this list is counted already; nothing changed",
             }
+
+        done = self._store.list_counted(pid)
+        if done:
+            return already(done)
+        _, pl = await self._owned_playlist(pid, "playlist_id") or (pid, {})
+        total = pl.get("tracks")
+        if not is_int(total):  # fail closed: without its size the read would be unbounded
+            raise ToolError("Spotify did not report the playlist's size; try again later")
+        if total > LIST_TRACKS_MAX:
+            raise ToolError(f"a hand-built list to count may hold at most {LIST_TRACKS_MAX} tracks")
+        items = await self._all_playlist_items(pid)
+        tracks = [
+            {
+                "track_id": t["id"],
+                "isrc": t.get("isrc"),
+                "title": t["name"],
+                "artists": t.get("artists") or [],
+            }
+            for t in ((i.get("item") or {}) for i in items[:LIST_TRACKS_MAX])
+            if t.get("id") and t.get("name")
+        ]
+        if not tracks:
+            raise ToolError("the playlist holds no track to count")
+        # Spotify text: it shows up in held_back reasons, so one plain line only.
+        name = plain_text(str(pl.get("name") or ""), ECHO_MAX) or pid
+        async with self._generate_lock:
+            done = self._store.list_counted(pid)  # a second call that came in meanwhile
+            if done:
+                return already(done)
+            self._store.add_list_plays(pid, name, day.isoformat(), tracks)
+        log.info("rotation: counted %s, %d tracks, as played on %s", pid, len(tracks), day)
+        return {
+            "counted": True,
+            "playlist": name,
+            "date": day.isoformat(),
+            "tracks": len(tracks),
+            "skipped": len(items) - len(tracks),
+        }
 
     @_boundary
     async def config(self, rotation: str, **updates: Any) -> Json:

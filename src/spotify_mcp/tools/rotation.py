@@ -331,6 +331,7 @@ def register(mcp: FastMCP) -> None:
     async def rotation_count_playlist(playlist_id: str, date: str) -> dict:
         """Count a hand-built playlist of yours in the global counts as played on `date`
         (YYYY-MM-DD, not in the future): each track on it gets one play, which the global rest
-        and rotation_global_counts see. A second call for the same playlist changes nothing. A
-        rotation's dated list is refused: its run counts it already."""
+        and rotation_global_counts see, as plays by "list <playlist name>". At most 200 tracks.
+        A second call for the same playlist changes nothing. A rotation's dated list is
+        refused: its run counts it already."""
         return await get_service().count_playlist(playlist_id, date)

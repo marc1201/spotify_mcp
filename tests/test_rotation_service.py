@@ -8,6 +8,7 @@ import asyncio
 import collections
 import datetime as dt
 import random
+import re
 
 import pytest
 from fastmcp.exceptions import ToolError
@@ -939,11 +940,17 @@ def add_wakeup(service, client, own: int = 60, track_count: int = 10) -> None:
     )
 
 
-def test_global_rest_holds_shared_songs_across_rotations(svc):
+def test_global_rest_holds_shared_songs_across_rotations(svc, monkeypatch):
     service, client, clock = svc
     add_wakeup(service, client)
-    off = run(service.generate("wakeup", dry_run=True))
-    assert "global_rest" not in off["rule_report"]  # off means off
+
+    def never(*_a, **_k):
+        raise AssertionError("a run read the plays of other rotations with the rest off")
+
+    with monkeypatch.context() as m:  # off means off: the picking never sees the ledger
+        m.setattr(service, "_ledger", never)
+        off = run(service.generate("wakeup", dry_run=True))
+    assert "global_rest" not in off["rule_report"]
     assert run(service.global_config())["config"] == {"global_rest_days": 0}
     with pytest.raises(ToolError, match="global_rest_days must be 0-60"):
         run(service.global_config(global_rest_days=61))
@@ -958,11 +965,18 @@ def test_global_rest_holds_shared_songs_across_rotations(svc):
     w1 = run(service.generate("wakeup", pin=[{"position": 1, "uri": free}]))
     why = {h["uri"]: h["reason"] for h in w1["held_back"]}
     assert all(why[t["uri"]] == f"global rest: candlelight {START}" for t in played)
+    rest_reasons = [r for r in why.values() if "global" in r]
+    assert rest_reasons and all(  # never "on the ...": the scheduled tasks print those
+        re.fullmatch(r"global rest: \S+ \d{4}-\d\d-\d\d", r) for r in rest_reasons
+    )
     assert not {t["uri"] for t in played} & {t["uri"] for t in w1["tracks"]}
     assert w1["rule_report"]["global_rest"] == {"days": 9, "held": len(played), "max_count_30d": 1}
 
     clock.advance()  # Candlelight rests its own shared songs too, and Wake-Up's
+    rows = "SELECT COUNT(*) FROM daily_tracks"
+    before = service._store._db.execute(rows).fetchone()[0]
     c2 = run(service.generate("candlelight", dry_run=True))
+    assert service._store._db.execute(rows).fetchone()[0] == before  # a dry run writes nothing
     why = {h["uri"]: h["reason"] for h in c2["held_back"]}
     w1_shared = [t for t in w1["tracks"] if t["track_id"] in SHARED]
     assert w1_shared and all(why[t["uri"]] == f"global rest: wakeup {START}" for t in w1_shared)
@@ -976,8 +990,7 @@ def test_global_rest_holds_shared_songs_across_rotations(svc):
     assert pinned["tracks"][0]["uri"] == played[0]["uri"]
     assert pinned["rule_report"]["global_rest"]["pinned"] == [played[0]["title"]]
 
-    # Dry runs write nothing; a forced run neither holds back its own list nor counts twice.
-    rows = "SELECT COUNT(*) FROM daily_tracks"
+    # A forced run neither holds back its own list nor counts twice.
     before = service._store._db.execute(rows).fetchone()[0]
     w2 = run(service.generate("wakeup"))
     again = run(service.generate("wakeup", force=True))
@@ -1017,10 +1030,10 @@ def test_global_rest_spaces_shared_songs_and_keeps_lists_full(svc):
                     plays[t["track_id"]].append(clock.day)
         clock.advance()
     assert len(plays) == len(SHARED)
+    windows = [START + dt.timedelta(days=s) for s in range(30, 90 - 29)]  # every 30-day window
     for days in plays.values():
         assert all((b - a).days >= 10 for a, b in zip(days, days[1:], strict=False)), days
-        late = [d for d in days if d >= START + dt.timedelta(days=30)]
-        assert all(sum(d <= x < d + dt.timedelta(days=30) for x in late) <= 3 for d in late)
+        assert all(sum(w <= x < w + dt.timedelta(days=30) for x in days) <= 3 for w in windows)
 
 
 def test_global_counts_hand_built_lists_and_the_shared_fields(svc):
@@ -1044,22 +1057,37 @@ def test_global_counts_hand_built_lists_and_the_shared_fields(svc):
 
     # A hand-built list counts once, on its date; rotation lists and others' lists are refused.
     client.playlists["special"] = {
-        "name": "Candlelight #2",
+        "name": "Candlelight\n\t#2",  # Spotify text: a reason gets one plain line of it
         "owner_id": ME,
         "items": [client.catalog["t030"], client.catalog["t050"]],
     }
+    client.playlists["huge"] = {**client.playlists["special"], "hidden": 199}  # 201 tracks
     with pytest.raises(ToolError, match="in the future"):
         run(service.count_playlist("special", (clock.day + dt.timedelta(days=1)).isoformat()))
     with pytest.raises(ToolError, match="you own"):
         run(service.count_playlist("followed", START.isoformat()))
     with pytest.raises(ToolError, match="dated list"):
         run(service.count_playlist(c1["playlist_id"], START.isoformat()))
-    assert run(service.count_playlist("special", START.isoformat()))["tracks"] == 2
+    with pytest.raises(ToolError, match="at most 200 tracks"):
+        run(service.count_playlist("huge", START.isoformat()))
+    real_get_playlist = client.get_playlist
+
+    async def sizeless(playlist_id, market=None):
+        return {k: v for k, v in (await real_get_playlist(playlist_id)).items() if k != "tracks"}
+
+    client.get_playlist = sizeless
+    with pytest.raises(ToolError, match="did not report the playlist's size"):
+        run(service.count_playlist("special", START.isoformat()))
+    client.get_playlist = real_get_playlist
+    client.playlists["blank"] = {**client.playlists["special"], "name": "\n\x07\t"}
+    assert run(service.count_playlist("blank", START.isoformat()))["playlist"] == "blank"
+    first = run(service.count_playlist("special", START.isoformat()))
+    assert first["tracks"] == 2 and first["playlist"] == "Candlelight #2"
     again = run(service.count_playlist("spotify:playlist:special", START.isoformat()))
     assert again["counted"] is False and again["tracks"] == 2
     led = service._ledger(clock.day, 30)
     today = clock.day.isoformat()
-    assert (START.isoformat(), "Candlelight #2") in led.plays(
+    assert (START.isoformat(), "list Candlelight #2") in led.plays(
         led.group("wakeup", "t4999"), "", today
     )
 

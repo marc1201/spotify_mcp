@@ -67,7 +67,23 @@ def test_ledger_shares_counts_and_skips_a_run():
     assert led.plays(home, "2026-12-01", "2026-12-31") == [
         ("2026-12-27", "melancholy"),
         ("2026-12-20", "wakeup"),
-        ("2026-12-12", "Candlelight #2"),
+        ("2026-12-12", "list Candlelight #2"),
     ]
     assert led.plays(home, "2026-12-21", "2026-12-31", skip=("melancholy", "2026-12-27")) == []
     assert led.songs() == sorted({home, solo}) and len(led.rows(home)) == 2
+
+
+def test_a_counted_duet_or_a_probe_never_joins_two_pool_songs():
+    pool = [
+        {**entry("a", "Hello", ["Adele"]), "rotation_id": "r1", "active": True},
+        {**entry("b", "Hello", ["Lionel Richie"]), "rotation_id": "r2", "active": True},
+    ]
+    duet = entry("x", "Hello", ["Adele", "Lionel Richie"])
+    extra = [{**duet, "playlist_name": "Mix", "play_date": "2026-12-01"}]
+    led = songs.Ledger(pool, [], extra, probes=[duet, entry("z", "Nothing", ["Nobody"])])
+    adele, lionel = led.group("r1", "a"), led.group("r2", "b")
+    assert adele != lionel and not led.shared(adele)
+    assert led.probe(0) == adele and led.probe(1) is None  # a probe in no pool: no song
+    assert led.plays(adele, "", "9") == [("2026-12-01", "list Mix")]
+    assert led.plays(lionel, "", "9") == []
+    assert led.pools(None) == {} and led.plays(None, "", "9") == [] and not led.shared(None)
