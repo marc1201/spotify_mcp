@@ -185,12 +185,16 @@ def test_columns_added_later_are_migrated_into_an_old_database(tmp_path):
     path = tmp_path / "old.db"
     old = sqlite3.connect(path)
     old.executescript(
-        store_mod.SCHEMA.replace("    release_year INTEGER,", "").replace("    lang TEXT,", "")
+        store_mod.SCHEMA.replace("    release_year INTEGER,", "")
+        .replace("    lang TEXT,", "")
+        .replace("    list_track_id TEXT,", "")
     )
     cols = {r[1] for r in old.execute("PRAGMA table_info(pool)")}
     assert "lang" not in cols and "release_year" not in cols
+    assert "list_track_id" not in {r[1] for r in old.execute("PRAGMA table_info(daily_tracks)")}
     old.close()
     s = store_mod.Store(str(path))
     cols = {r["name"] for r in s._db.execute("PRAGMA table_info(pool)")}
     assert {"lang", "release_year"} <= cols
+    assert "list_track_id" in {r["name"] for r in s._db.execute("PRAGMA table_info(daily_tracks)")}
     store_mod.Store(str(path))  # a second open finds them and changes nothing

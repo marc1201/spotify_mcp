@@ -83,16 +83,33 @@ def release_year(release_date: str | None) -> int:
     return int(head) if head.isdigit() else 0
 
 
+def norm_text(s: str) -> str:
+    """A title or artist name reduced to plain lowercase words, without bracketed or ' - ' suffixes:
+    remasters, live takes and feat. credits compare equal."""
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"\s*[(\[].*?[)\]]", "", s)  # (feat. X), [Remastered]
+    s = re.sub(r"\s+-\s+.*$", "", s)  # " - Remastered 2021", " - uncut"
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
 def norm_key(title: str, artist: str) -> str:
     """Normalized 'title|primary artist' so remasters, relinked ids and feat. credits still match."""
+    return f"{norm_text(title)}|{norm_text(artist)}"
 
-    def norm(s: str) -> str:
-        s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
-        s = re.sub(r"\s*[(\[].*?[)\]]", "", s)  # (feat. X), [Remastered]
-        s = re.sub(r"\s+-\s+.*$", "", s)  # " - Remastered 2021", " - uncut"
-        return re.sub(r"[^a-z0-9]+", " ", s).strip()
 
-    return f"{norm(title)}|{norm(artist)}"
+def recording_fields(track: Json, artists: list[str], key: str) -> Json:
+    """The pool columns that describe a recording, from a Spotify track, its artists and norm_key."""
+    return {
+        "track_id": track["id"],
+        "uri": track["uri"],
+        "title": track["name"],
+        "artists": artists,
+        "primary_artist": artists[0],
+        "isrc": track.get("isrc"),
+        "duration_ms": track.get("duration_ms"),
+        "title_key": key,
+        "release_year": release_year(track.get("release_date")),
+    }
 
 
 def skipped_movements(cfg: Json, day: dt.date | None) -> list[int]:
@@ -397,7 +414,8 @@ class RotationService:
         Spotify reports and none is unavailable (no id), and when more than a quarter of its
         recorded tracks look removed at once (a partial read, or a refill the store never
         recorded), nothing is taken out and a note says so. A track switched back on after a list
-        was made is never taken out again for that list."""
+        was made is never taken out again for that list. A song whose recording was replaced
+        since counts as present in either recording."""
         found: dict[str, Json] = {}
         notes: list[str] = []
         for run in self._store.live_runs(rotation):
@@ -417,7 +435,9 @@ class RotationService:
                 continue
             present = set(ids)
             recorded = self._store.run_tracks(rotation, run["run_date"])
-            missing = [t for t in recorded if t["track_id"] not in present]
+            missing = [
+                t for t in recorded if t["list_id"] not in present and t["track_id"] not in present
+            ]
             if len(missing) * QUARANTINE_SHARE_MAX > len(recorded):
                 notes.append(
                     f"{name}: {len(missing)} of {len(recorded)} songs missing, more than a quarter "
@@ -521,7 +541,10 @@ class RotationService:
                 "date": r["run_date"],
                 "playlist_name": r["playlist_name"],
             }
-            for k in self._live_keys(r["track_id"], r["isrc"], r["title_key"]):
+            keys = self._live_keys(r["track_id"], r["isrc"], r["title_key"])
+            if r["list_id"] != r["track_id"]:  # the list holds a recording replaced since
+                keys.append(f"id:{r['list_id']}")
+            for k in keys:
                 if where not in idx.setdefault(k, []):
                     idx[k].append(where)
         return idx
@@ -843,13 +866,7 @@ class RotationService:
             active = self._pool_view(rotation, before=None, active_only=True)
             artists = track.get("artists") or ["Unknown"]
             row = {
-                "track_id": track["id"],
-                "uri": track["uri"],
-                "title": track["name"],
-                "artists": artists,
-                "primary_artist": artists[0],
-                "isrc": track.get("isrc"),
-                "duration_ms": track.get("duration_ms"),
+                **recording_fields(track, artists, norm_key(track["name"], artists[0])),
                 "movement": movement,
                 "src_position": NEW_SRC_POSITION,
                 "source": "new",
@@ -858,8 +875,6 @@ class RotationService:
                 "active": True,
                 "count_offset": min((r["play_count"] for r in active), default=0),
                 "note": note,
-                "title_key": norm_key(track["name"], artists[0]),
-                "release_year": release_year(track.get("release_date")),
                 "lang": lang,
             }
             self._store.add_pool_track(rotation, row)
@@ -1355,13 +1370,7 @@ class RotationService:
                         seen_isrcs.add(isrc)
                     rows.append(
                         {
-                            "track_id": t["id"],
-                            "uri": t["uri"],
-                            "title": t["name"],
-                            "artists": t["artists"],
-                            "primary_artist": t["artists"][0],
-                            "isrc": isrc,
-                            "duration_ms": t.get("duration_ms"),
+                            **recording_fields(t, t["artists"], key),
                             "movement": movement_for(pos, len(items), cfg["movements"]),
                             "src_position": pos,
                             "source": source,
@@ -1370,8 +1379,6 @@ class RotationService:
                             "active": True,
                             "count_offset": offset,
                             "note": None,
-                            "title_key": key,
-                            "release_year": release_year(t.get("release_date")),
                             "lang": lang,
                         }
                     )
@@ -1425,6 +1432,76 @@ class RotationService:
             what = ", ".join(f"{k}={v!r}" for k, v in changes.items())[:NOTE_MAX]
             self._store.add_event(rotation, tid, "updated", actor, what)
             return {**self._store.pool_track(rotation, tid), "changed": sorted(changes)}
+
+    @_boundary
+    async def pool_replace(
+        self, rotation: str, uri: str, new_uri: str, reason: str = "", actor: str = "chat"
+    ) -> Json:
+        """Give a pool track another recording of the same song (a live take for the studio one).
+        It keeps its play history, movement, note, language, on/off state and events. The dated
+        lists already on Spotify keep the recording they were made with, and the quarantine
+        check and exclusivity recognise it there."""
+        async with self._lock(rotation):
+            cfg = self._cfg(rotation)
+            actor = self._actor(actor)
+            reason = self._text(reason, "reason", NOTE_MAX)
+            old_id = parse_id(uri)
+            row = self._store.pool_track(rotation, old_id)
+            if row is None:
+                raise ToolError(f"{uri} is not in the {rotation} pool")
+            track = await self._client.get_item("track", new_uri, market=cfg["market"])
+            if not track:
+                raise ToolError(f"track not found: {new_uri}")
+            if track["id"] == old_id:
+                raise ToolError(f"{track['name']} is already the recording in the pool")
+            artists = track.get("artists") or ["Unknown"]
+            key = norm_key(track["name"], artists[0])
+            dup = self._store.pool_match(
+                rotation, track["id"], track.get("isrc"), key, other_than=old_id
+            )
+            if dup:
+                state = "active" if dup["active"] else "inactive"
+                raise ToolError(
+                    f"already in the pool as {dup['primary_artist']} - {dup['title']} "
+                    f"({dup['source']}, {state})"
+                )
+            same_artist = {norm_text(a) for a in artists} & {norm_text(a) for a in row["artists"]}
+            if norm_text(track["name"]) != norm_text(row["title"]) or not same_artist:
+                raise ToolError(
+                    f"{artists[0]} - {track['name']} is not a recording of "
+                    f"{row['primary_artist']} - {row['title']}: the title and one artist must "
+                    "match. For another song, switch this one off with rotation_pool_set_active "
+                    "and add the new one with rotation_pool_add."
+                )
+            if track.get("is_playable") is False:
+                raise ToolError(f"{track['name']} is not playable in market {cfg['market']}")
+            new = recording_fields(track, artists, key)
+            was = f"was {row['uri']} ({row['primary_artist']} - {row['title']})"
+            why = f"{was}: {reason}" if reason else was
+            self._store.replace_pool_track(rotation, old_id, new, actor, why[:NOTE_MAX])
+            log.info(
+                "rotation %s: replaced %s - %s with %s (%s)",
+                rotation,
+                row["primary_artist"],
+                row["title"],
+                track["uri"],
+                actor,
+            )
+            view = self._pool_view(rotation, before=None, active_only=False)
+            out = {
+                **next(r for r in view if r["track_id"] == track["id"]),
+                "replaced": {
+                    "uri": row["uri"],
+                    "title": row["title"],
+                    "release_year": row["release_year"],
+                },
+                "note_on_lists": "dated lists already on Spotify keep the old recording until "
+                "retention removes them; swapping it there by hand is fine",
+            }
+            if cfg["pool_playlist_id"] and row["active"]:
+                err = await self._sync_pool_playlist(cfg, add=[track["uri"]], remove=[row["uri"]])
+                out["pool_playlist"] = err or "replaced"
+            return out
 
     @_boundary
     async def pool_set_lang(

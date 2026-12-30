@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS daily_tracks (
     movement INTEGER NOT NULL,
     gap_at_pick INTEGER,                 -- NULL if the track had never played
     bucket TEXT NOT NULL,                -- A gap 3-4, B gap 5, C gap 6-7, F rested, debut
+    list_track_id TEXT,                  -- the recording on the dated list, once since replaced
     PRIMARY KEY (rotation_id, run_date, position)
 );
 CREATE INDEX IF NOT EXISTS daily_tracks_by_track ON daily_tracks (rotation_id, track_id, run_date);
@@ -74,7 +75,8 @@ CREATE TABLE IF NOT EXISTS pool_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     rotation_id TEXT NOT NULL,
     track_id TEXT NOT NULL,
-    event TEXT NOT NULL,                 -- added, deactivated, reactivated, updated, quarantined
+    event TEXT NOT NULL,                 -- added, deactivated, reactivated, updated, quarantined,
+                                         -- replaced
     at TEXT NOT NULL,
     actor TEXT NOT NULL,
     reason TEXT
@@ -126,7 +128,11 @@ class Store:
 
     # Columns added after the first release: CREATE TABLE IF NOT EXISTS leaves an existing table
     # as it is, so they are added here. Constant identifiers only (DDL takes no parameters).
-    _ADDED_COLUMNS = (("pool", "release_year", "INTEGER"), ("pool", "lang", "TEXT"))
+    _ADDED_COLUMNS = (
+        ("pool", "release_year", "INTEGER"),
+        ("pool", "lang", "TEXT"),
+        ("daily_tracks", "list_track_id", "TEXT"),
+    )
 
     def _migrate(self) -> None:
         for table, column, kind in self._ADDED_COLUMNS:
@@ -182,13 +188,19 @@ class Store:
         return self._pool_row(r) if r else None
 
     def pool_match(
-        self, rotation_id: str, track_id: str, isrc: str | None, norm_key: str
+        self,
+        rotation_id: str,
+        track_id: str,
+        isrc: str | None,
+        norm_key: str,
+        other_than: str = "",
     ) -> Row | None:
-        """The pool row that is the same song: by id, ISRC, or normalized title + primary artist."""
+        """The pool row that is the same song: by id, ISRC, or normalized title + primary artist.
+        other_than: a track id whose own row does not count."""
         r = self._db.execute(
-            "SELECT p.* FROM pool p WHERE p.rotation_id=? AND (p.track_id=? "
+            "SELECT p.* FROM pool p WHERE p.rotation_id=? AND p.track_id<>? AND (p.track_id=? "
             "OR (p.isrc IS NOT NULL AND p.isrc=?) OR p.title_key=?) LIMIT 1",
-            (rotation_id, track_id, isrc, norm_key),
+            (rotation_id, other_than, track_id, isrc, norm_key),
         ).fetchone()
         return self._pool_row(r) if r else None
 
@@ -270,6 +282,44 @@ class Store:
                 + ", ".join(sets[k] for k in changes)
                 + " WHERE rotation_id=? AND track_id=?",
                 (*changes.values(), rotation_id, track_id),
+            )
+
+    def replace_pool_track(
+        self, rotation_id: str, old_id: str, new: Row, actor: str, reason: str
+    ) -> None:
+        """Give a pool track another recording, in one transaction: the row takes the new id and
+        recording fields, its runs and events follow it, and each run keeps in list_track_id the
+        recording its dated list was made with."""
+        with self._db:
+            self._db.execute(
+                "UPDATE pool SET track_id=?, uri=?, title=?, artists=?, primary_artist=?, isrc=?, "
+                "duration_ms=?, title_key=?, release_year=? WHERE rotation_id=? AND track_id=?",
+                (
+                    new["track_id"],
+                    new["uri"],
+                    new["title"],
+                    json.dumps(new["artists"]),
+                    new["primary_artist"],
+                    new.get("isrc"),
+                    new.get("duration_ms"),
+                    new["title_key"],
+                    new.get("release_year"),
+                    rotation_id,
+                    old_id,
+                ),
+            )
+            self._db.execute(  # SET reads the old values: list_track_id keeps the first recording
+                "UPDATE daily_tracks SET list_track_id=COALESCE(list_track_id, track_id), "
+                "track_id=? WHERE rotation_id=? AND track_id=?",
+                (new["track_id"], rotation_id, old_id),
+            )
+            self._db.execute(
+                "UPDATE pool_events SET track_id=? WHERE rotation_id=? AND track_id=?",
+                (new["track_id"], rotation_id, old_id),
+            )
+            self._db.execute(
+                self._EVENT_INSERT,
+                (rotation_id, new["track_id"], "replaced", _now(), actor, reason),
             )
 
     def _clear(self, rotation_id: str) -> dict[str, int]:
@@ -402,6 +452,7 @@ class Store:
     def run_tracks(self, rotation_id: str, run_date: str) -> list[Row]:
         rows = self._db.execute(
             "SELECT d.position, d.track_id, d.movement, d.gap_at_pick, d.bucket, "
+            "COALESCE(d.list_track_id, d.track_id) AS list_id, "
             "p.uri, p.title, p.primary_artist FROM daily_tracks d "
             "JOIN pool p ON p.rotation_id=d.rotation_id AND p.track_id=d.track_id "
             "WHERE d.rotation_id=? AND d.run_date=? ORDER BY d.position",
@@ -501,10 +552,11 @@ class Store:
         return r is not None
 
     def live_list_tracks(self, other_than: str) -> list[Row]:
-        """Every track on a dated list of another rotation whose playlist is still on Spotify."""
+        """Every track on a dated list of another rotation whose playlist is still on Spotify, with
+        list_id, the recording on that list."""
         rows = self._db.execute(
-            "SELECT r.rotation_id, r.run_date, r.playlist_name, p.track_id, p.isrc, p.title_key "
-            "FROM daily_runs r "
+            "SELECT r.rotation_id, r.run_date, r.playlist_name, p.track_id, p.isrc, p.title_key, "
+            "COALESCE(d.list_track_id, d.track_id) AS list_id FROM daily_runs r "
             "JOIN daily_tracks d ON d.rotation_id=r.rotation_id AND d.run_date=r.run_date "
             "JOIN pool p ON p.rotation_id=d.rotation_id AND p.track_id=d.track_id "
             "WHERE r.rotation_id<>? AND r.playlist_removed_at IS NULL "

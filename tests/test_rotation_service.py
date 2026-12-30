@@ -796,6 +796,73 @@ def test_pool_update_delete_and_reset(svc):
         run(service.status("candlelight"))
 
 
+def test_pool_replace_swaps_the_recording_and_keeps_the_history(svc):
+    service, client, clock = svc
+    client.playlists["quar"] = {"name": "Quarantine", "owner_id": ME, "items": [], "public": False}
+    client.playlists["poolpl"] = {"name": "4 Collection - Candlelight", "owner_id": ME, "items": []}
+    run(service.config("candlelight", quarantine_playlist_id="quar", pool_playlist_id="poolpl"))
+    d1 = run(service.generate("candlelight"))
+    old, other = d1["tracks"][0], d1["tracks"][1]
+    run(service.pool_update("candlelight", old["uri"], note="the studio take", lang="de"))
+    live = {
+        **client.catalog[old["track_id"]],
+        "id": "t970",
+        "uri": "spotify:track:t970",
+        "name": f"{old['title']} - Live",
+        "isrc": "LIVE70",
+        "release_date": "1971-03",
+    }
+    client.catalog["t970"] = live
+    client.catalog["t971"] = {
+        **live,
+        "id": "t971",
+        "uri": "spotify:track:t971",
+        "is_playable": False,
+    }
+    before = next(r for r in run(service.pool_list("candlelight")) if r["uri"] == old["uri"])
+
+    with pytest.raises(ToolError, match="already in the pool as"):
+        run(service.pool_replace("candlelight", old["uri"], other["uri"]))
+    with pytest.raises(ToolError, match="is not a recording of"):
+        run(service.pool_replace("candlelight", old["uri"], "t960"))
+    with pytest.raises(ToolError, match="not playable"):
+        run(service.pool_replace("candlelight", old["uri"], "t971"))
+    with pytest.raises(ToolError, match="already the recording"):
+        run(service.pool_replace("candlelight", old["uri"], old["uri"]))
+    with pytest.raises(ToolError, match="not in the candlelight pool"):
+        run(service.pool_replace("candlelight", "t970", old["uri"]))
+
+    res = run(service.pool_replace("candlelight", old["uri"], "t970", reason="the live take"))
+    assert res["uri"] == "spotify:track:t970" and res["release_year"] == 1971
+    assert res["replaced"]["uri"] == old["uri"] and res["pool_playlist"] == "replaced"
+    pool = run(service.pool_list("candlelight", active_only=False))
+    after = next(r for r in pool if r["uri"] == "spotify:track:t970")
+    for k in ("play_count", "last_played", "movement", "note", "source", "active"):
+        assert after[k] == before[k], k
+    assert old["uri"] not in {r["uri"] for r in pool}
+    assert service._store.pool_track("candlelight", "t970")["lang"] == "de"
+    events = service._store._db.execute(
+        "SELECT event FROM pool_events WHERE track_id='t970'"
+    ).fetchall()
+    assert {"added", "updated", "replaced"} <= {e[0] for e in events}
+    assert [t["uri"] for t in client.playlists["poolpl"]["items"]] == ["spotify:track:t970"]
+    assert run(service.history("candlelight"))[0]["tracks"][0]["uri"] == "spotify:track:t970"
+    assert f"id:{old['track_id']}" in service._live_index("other")  # exclusivity sees the old one
+
+    # The dated list still holds the studio take, or the live one once swapped there by hand:
+    # either way the song is present and nothing is quarantined.
+    clock.advance()
+    listed = client.playlists[d1["playlist_id"]]
+    for _ in range(2):
+        dry = run(service.generate("candlelight", dry_run=True))
+        assert not [h for h in dry["held_back"] if h["reason"].endswith("quarantined")]
+        listed["items"] = [live if t["uri"] == old["uri"] else t for t in listed["items"]]
+    # Removed in the app, it is quarantined as the recording it now is.
+    listed["items"] = [t for t in listed["items"] if t["uri"] != "spotify:track:t970"]
+    real = run(service.generate("candlelight"))
+    assert [q["uri"] for q in real["quarantined"]["tracks"]] == ["spotify:track:t970"]
+
+
 def test_retention_counts_days_and_keeps_newest(svc):
     service, client, clock = svc
     run(service.config("candlelight", retention_days=2))

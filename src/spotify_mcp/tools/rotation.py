@@ -157,6 +157,19 @@ def register(mcp: FastMCP) -> None:
         )
 
     @mcp.tool
+    async def rotation_pool_replace(
+        uri: str, new_uri: str, rotation: str = "candlelight", reason: str = "", actor: str = "chat"
+    ) -> dict:
+        """Swap a pool track's recording, e.g. a live take for the studio version: uri is the
+        track in the pool, new_uri the recording to use instead. It must be the same song (the
+        same title, remaster and live suffixes ignored, and one artist in common) and not in the
+        pool yet. The song keeps its play history, movement, note, language and on/off state,
+        and takes the new recording's title, artists, ISRC and release year; the pool playlist,
+        if set, follows. Dated lists already on Spotify keep the old recording until retention
+        removes them, and either recording counts as present there."""
+        return await get_service().pool_replace(rotation, uri, new_uri, reason=reason, actor=actor)
+
+    @mcp.tool
     async def rotation_pool_set_lang(
         uris: list[str], lang: str, rotation: str = "candlelight", actor: str = "chat"
     ) -> dict:

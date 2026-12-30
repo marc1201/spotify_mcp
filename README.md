@@ -41,7 +41,7 @@ claude.ai ──OAuth(DCR+PKCE)──▶ mcp.example.com/mcp ──OAuthProxy─
 
 - **Server:** Python + FastMCP (`>=2.14,<3`), uvicorn on a unix socket from systemd on the VPS, or
   on `127.0.0.1:8080` off the box. Either way it is reachable only through the tunnel.
-- **58 tools:** playback, queue, devices, search/lookup, playlists, library, follow, profile, top items,
+- **59 tools:** playback, queue, devices, search/lookup, playlists, library, follow, profile, top items,
   and the daily rotation (below).
 - **Regime auto-detect:** Spotify's 2026 dev-mode split (FULL vs RESTRICTED endpoint sets) is detected
   on first authenticated call; library/follow/playlist paths route automatically. FULL-only tools
@@ -102,6 +102,7 @@ after Spotify succeeded.
 | `rotation_pool_list`, `rotation_history` | the pool with counts; the last N runs with buckets |
 | `rotation_seed` | import from playlists, movements spread evenly over each; `reset` wipes pool and history first |
 | `rotation_pool_set_lang`, `rotation_pool_enrich` | set the language of up to 100 tracks; look up missing release years, 50 per call, paced and one call at a time across rotations, stopping with `rate_limited` when Spotify blocks lookups |
+| `rotation_pool_replace` | swap a track's recording for another of the same song (a live take for the studio one): play history, movement, note, language and state stay; dated lists already on Spotify keep the old recording until retention, and either counts as present there |
 | `rotation_pool_update`, `rotation_delete` | change a track's movement, note or language; delete a whole rotation (two steps: the first call returns the confirm token). Reset and delete snapshot the database first (`data/rotation.<stamp>.<op>.bak.db`) and leave the rotation's playlists on Spotify, which retention then no longer tracks |
 | `rotation_config` | read or change the shape (track_count, movements, per_movement), period_days (1 daily, 7 weekly: gap rules count in periods), taste brief, name template (`{date}`, `{dd}.{mm}.`), artist cap, retention (days), pool floor, new-song schedule and `new_songs_per_run`, position rules such as first and last slot by Sade, `exclusive` (no song shared with another rotation's live list), `weekend_skip_movements`, `quarantine_playlist_id`, `pool_playlist_id`, the caps per list `vintage_before`/`vintage_max` and `lang_max_pct`, and `order` (`shuffle` or `source`) |
 
