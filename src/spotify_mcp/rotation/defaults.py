@@ -12,9 +12,12 @@ BASE: dict[str, Any] = {
     "movements": 4,  # 1 = no arc: per_movement is the whole list and track movements are ignored
     "per_movement": 6,
     "period_days": 1,  # 1 = daily, 7 = weekly; every gap rule counts in periods
-    "cap_3_4_pct": 20,  # R2: at most this share with gap 3-4
-    "cap_3_5_pct": 50,  # R3: at most this share with gap 3-5
-    "min_fresh_pct": 20,  # R4: at least this share rested (gap 8+ or never played)
+    "exclude_periods": 2,  # R1: a song sits out this many periods after a list (never relaxed)
+    # R2 and R3 cap the two and the three periods right after that: gaps 3-4 and 3-5 by default.
+    "cap_3_4_pct": 20,  # R2: at most this share from the first two periods after R1
+    "cap_3_5_pct": 50,  # R3: at most this share from the first three periods after R1
+    "min_fresh_pct": 20,  # R4: at least this share rested (rested_periods+ or never played)
+    "rested_periods": 8,  # rested from this gap on; at least exclude_periods + 5
     "new_song_daily_until": "2026-12-31",  # R5: one new song every day up to and including this date
     "new_song_then_every_days": 7,  # R5 afterwards: one new song in every rolling window of this many days
     "artist_cap": 3,  # tracks per artist per daily playlist
@@ -109,4 +112,9 @@ EDITABLE: tuple[str, ...] = (
     "vintage_max",
     "lang_max_pct",
     "order",
+    "exclude_periods",
+    "rested_periods",
+    "cap_3_4_pct",
+    "cap_3_5_pct",
+    "min_fresh_pct",
 )

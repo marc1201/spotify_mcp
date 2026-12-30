@@ -12,13 +12,15 @@ movement), count (effective play count), last (date of its last daily playlist, 
 and optionally year (release year) and lang (language code) for the per-list caps.
 Nothing here mutates the pool; the caller persists the result.
 
-Gap = days since the track's last daily playlist (never played counts as rested). Buckets:
-  X   gap 1-2          excluded (R1, never relaxed)
-  A   gap 3-4          capped by R2 and R3
-  B   gap 5            capped by R3
-  C6  gap 6            free
+Gap = periods since the track's last playlist (never played counts as rested). Buckets, with the
+default exclude_periods 2 and rested_periods 8:
+  X   gap 1-2          excluded (R1, never relaxed): up to exclude_periods
+  A   gap 3-4          capped by R2 and R3: the two periods after that
+  B   gap 5            capped by R3: the third
+  C6  gap 6            free: up to two periods before rested
   C7  gap 7            free, but it is tomorrow's rested supply (the lookahead protects it)
-  F   gap 8+ or never  rested (R4 needs min_fresh of these)
+  F   gap 8+ or never  rested (R4 needs min_fresh of these): from rested_periods on
+rested_periods >= exclude_periods + 5 keeps the buckets apart.
 """
 
 from __future__ import annotations
@@ -33,6 +35,8 @@ Track = dict[str, Any]
 Pins = dict[str, tuple[int, int]]  # track id -> (movement, slot index inside that movement)
 
 NEVER_PLAYED = 10**6  # larger than any real gap
+EXCLUDE_PERIODS = 2  # R1: no repeat within this many periods
+RESTED_PERIODS = 8  # R4: rested from this many periods on
 
 
 class Selection(NamedTuple):
@@ -50,18 +54,20 @@ def gap_of(track: Track, today: dt.date, period_days: int = 1) -> int:
     return NEVER_PLAYED if last is None else (today - last).days // period_days
 
 
-def bucket_of(gap: int) -> str:
-    if gap <= 2:
+def bucket_of(gap: int, exclude: int = EXCLUDE_PERIODS, rested: int = RESTED_PERIODS) -> str:
+    """The bucket of a gap: see the table at the top. Excluded and capped win if rested is set
+    closer than the config allows."""
+    if gap <= exclude:
         return "X"
-    if gap <= 4:
+    if gap <= exclude + 2:
         return "A"
-    if gap == 5:
+    if gap == exclude + 3:
         return "B"
-    if gap == 6:
-        return "C6"
-    if gap == 7:
+    if gap >= rested:
+        return "F"
+    if gap == rested - 1:
         return "C7"
-    return "F"
+    return "C6"
 
 
 def select(
@@ -75,11 +81,13 @@ def select(
     recent_openers: Sequence[str] = (),
 ) -> Selection:
     """Pick cfg['size'] tracks for `today`. cfg keys: size, movements (default 4), per_movement,
-    period_days (default 1: gaps count in days; 7: in weeks), cap_3_4, cap_3_5, min_fresh,
-    artist_cap, lookahead_margin, and movement_ids (default 1..movements): the movements this list
-    plays, in order; a track from any other movement is not eligible (a weekend without the
-    energetic tier). Optional caps per list: vintage_before + vintage_max (at most that many
-    tracks released before that year) and lang_max ({language: most tracks}); tracks with no year
+    period_days (default 1: gaps count in days; 7: in weeks), exclude_periods and rested_periods
+    (the bucket bounds, default 2 and 8), cap_3_4, cap_3_5, min_fresh (counts for the A, A+B and
+    F buckets), artist_cap, lookahead_margin, and movement_ids (default 1..movements): the
+    movements this list plays, in order; a track from any other movement is not eligible (a
+    weekend without the energetic tier). Optional caps per list: vintage_before + vintage_max
+    (at most that many tracks released before that year) and lang_max ({language: most
+    tracks}); tracks with no year
     or language are not counted. When the caps alone would leave the list short, they are relaxed
     for the missing slots and logged. `rng` must be seeded by the caller with the rotation
     and the date so that a dry run and the real run agree. Each position rule is a dict
@@ -93,13 +101,15 @@ def select(
     n_movements = cfg.get("movements", 4)
     moves = list(cfg.get("movement_ids") or range(1, n_movements + 1))
     period = cfg.get("period_days", 1)
+    exclude = cfg.get("exclude_periods", EXCLUDE_PERIODS)
+    rested = cfg.get("rested_periods", RESTED_PERIODS)
     cap_34, cap_345, min_fresh = cfg["cap_3_4"], cfg["cap_3_5"], cfg["min_fresh"]
     artist_cap, margin = cfg["artist_cap"], cfg["lookahead_margin"]
     vintage_before, vintage_max = cfg.get("vintage_before"), cfg.get("vintage_max") or 0
     lang_max: dict[str, int] = cfg.get("lang_max") or {}
 
     def bucket(s: Track) -> str:
-        return bucket_of(gap_of(s, today, period))
+        return bucket_of(gap_of(s, today, period), exclude, rested)
 
     elig = [s for s in pool if s["active"] and bucket(s) != "X" and s["move"] in moves]
     jitter = {s["id"]: rng.random() for s in elig}

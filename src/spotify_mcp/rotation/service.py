@@ -46,6 +46,7 @@ LIBRARY_CHECK_MAX = 25
 HISTORY_DAYS_MAX = 365
 TRACK_COUNT_MAX = 100  # one add-items call
 PERIOD_DAYS_MAX = 31
+GAP_PERIODS_MAX = 52  # exclude_periods and rested_periods
 RETENTION_DAYS_MAX = 366
 NEW_SONG_EVERY_DAYS_MAX = 366
 POOL_FLOOR_MAX = 5000
@@ -134,6 +135,8 @@ def engine_config(cfg: Json, day: dt.date | None = None) -> dict[str, Any]:
         "movements": 1 if single else cfg["movements"],
         "per_movement": n if single else cfg["per_movement"],
         "period_days": cfg["period_days"],
+        "exclude_periods": cfg["exclude_periods"],
+        "rested_periods": cfg["rested_periods"],
         "cap_3_4": cfg["cap_3_4_pct"] * n // 100,
         "cap_3_5": cfg["cap_3_5_pct"] * n // 100,
         "min_fresh": -(-cfg["min_fresh_pct"] * n // 100),
@@ -903,7 +906,7 @@ class RotationService:
         self, cfg: Json, day: dt.date, by_id: dict[str, Json], held: dict[str, str], pin: list[Any]
     ) -> list[Json]:
         """This run's exact-track pins as engine position rules. Each must be an active pool track,
-        not held back, and not played within the last two periods (R1 is never relaxed)."""
+        not held back, and not played within the last exclude_periods (R1 is never relaxed)."""
         if len(pin) > cfg["track_count"]:
             raise ToolError(f"at most {cfg['track_count']} pins")
         out: list[Json] = []
@@ -922,9 +925,10 @@ class RotationService:
             last = row["last_played"]
             if last:
                 gap = engine.gap_of({"last": dt.date.fromisoformat(last)}, day, cfg["period_days"])
-                if engine.bucket_of(gap) == "X":
+                if engine.bucket_of(gap, cfg["exclude_periods"], cfg["rested_periods"]) == "X":
                     raise ToolError(
-                        f"{row['title']} played on {last}: no repeat within two periods (R1)"
+                        f"{row['title']} played on {last}: no repeat within "
+                        f"{cfg['exclude_periods']} periods (R1)"
                     )
             if any(o["position"] == pos or o["track_id"] == tid for o in out):
                 raise ToolError(f"pin at position {pos} repeats a position or a track")
@@ -1024,7 +1028,7 @@ class RotationService:
         for pos, t in enumerate(sel.tracks, 1):
             row = by_id[t["id"]]
             gap = engine.gap_of(t, day, period)
-            bucket = engine.bucket_of(gap)
+            bucket = engine.bucket_of(gap, ecfg["exclude_periods"], ecfg["rested_periods"])
             tracks.append(
                 {
                     "position": pos,
@@ -1043,8 +1047,13 @@ class RotationService:
         report = {
             "date": d,
             "period_days": period,
+            "exclude_periods": ecfg["exclude_periods"],
+            "rested_periods": ecfg["rested_periods"],
             "tracks": len(tracks),
-            "R1_gap_1_2": sum(1 for t in tracks if t["gap"] is not None and t["gap"] <= 2),
+            # R1 to R3 keep their default names; their bands follow exclude_periods
+            "R1_gap_1_2": sum(
+                1 for t in tracks if t["gap"] is not None and t["gap"] <= ecfg["exclude_periods"]
+            ),
             "R2_gap_3_4": {"value": sel.report["R2_gap_3_4"], "max": ecfg["cap_3_4"]},
             "R3_gap_3_5": {"value": sel.report["R3_gap_3_5"], "max": ecfg["cap_3_5"]},
             "R4_rested": {"value": sel.report["R4_rested"], "min": ecfg["min_fresh"]},
@@ -1678,6 +1687,14 @@ class RotationService:
                 raise ToolError("exclusive must be true or false")
             if "lookahead_margin" in changes and changes["lookahead_margin"] < 0:
                 raise ToolError("lookahead_margin must be 0 or more")
+            for key in ("cap_3_4_pct", "cap_3_5_pct", "min_fresh_pct"):
+                v = changes.get(key)
+                if v is not None and (not is_int(v) or not 0 <= v <= 100):
+                    raise ToolError(f"{key} must be 0-100")
+            for key in ("exclude_periods", "rested_periods"):
+                v = changes.get(key)
+                if v is not None and (not is_int(v) or not 1 <= v <= GAP_PERIODS_MAX):
+                    raise ToolError(f"{key} must be 1-{GAP_PERIODS_MAX}")
             if "taste_brief" in changes:
                 changes["taste_brief"] = self._text(
                     changes["taste_brief"], "taste_brief", TASTE_BRIEF_MAX
@@ -1711,6 +1728,14 @@ class RotationService:
                         f"retention_days {merged['retention_days']} would unfollow the previous period's "
                         f"playlist at once; set it to at least {2 * merged['period_days']} in the same call"
                     )
+            if {"exclude_periods", "rested_periods"} & set(changes) and (
+                merged["rested_periods"] < merged["exclude_periods"] + 5
+            ):
+                raise ToolError(
+                    f"rested_periods must be at least exclude_periods + 5 "
+                    f"({merged['exclude_periods'] + 5}): R2 and R3 cap the three periods after "
+                    "the rest window, and the period before rested is the next run's supply"
+                )
             if "position_rules" in changes:
                 changes["position_rules"] = self._validate_position_rules(
                     merged, rotation, changes["position_rules"]

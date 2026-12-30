@@ -221,14 +221,24 @@ def register(mcp: FastMCP) -> None:
         vintage_max: int | None = None,
         lang_max_pct: dict[str, int] | None = None,
         order: str | None = None,
+        exclude_periods: int | None = None,
+        rested_periods: int | None = None,
+        cap_3_4_pct: int | None = None,
+        cap_3_5_pct: int | None = None,
+        min_fresh_pct: int | None = None,
     ) -> dict:
         """Read the rotation's config, or change the given fields (the rest stay).
         Shape: track_count (max 100), movements and per_movement (movements x per_movement =
         track_count; movements=1 means no arc and the tracks' movements are ignored).
-        period_days: 1 daily, 7 weekly; every gap rule (no repeat within 2 periods, caps on
-        3-4 and 3-5 periods, rested = 8+ periods) counts in periods, while retention_days and
-        new_song_then_every_days stay in days. name_template takes date tokens: {date}
-        (2026-10-18), {dd} {mm} {yy} {yyyy}, or {date:<strftime>}. position_rules pins slots to
+        period_days: 1 daily, 7 weekly; the gap rules count in periods, while retention_days and
+        new_song_then_every_days stay in days. The gap rules: exclude_periods (R1, default 2), a
+        song sits out that many periods after a list, never relaxed; cap_3_4_pct (R2, default
+        20) and cap_3_5_pct (R3, default 50), at most that share of the list from the first two
+        and the first three periods after that (gaps 3-4 and 3-5 by default); min_fresh_pct (R4,
+        default 20), at least that share rested: not played for rested_periods (default 8, at
+        least exclude_periods + 5) or never. name_template takes date tokens: {date}
+        (2026-10-18), {dd} {mm} {yy} {yyyy}, or {date:<strftime>}.
+        position_rules pins slots to
         an artist already in the pool, e.g. [{"position": "first", "artist": "Sade",
         "movements": [1, 2]}]; position is 1-based or 'first'/'last', movements (optional) are
         where the track may come from; pass [] to clear. new_song_daily_until is YYYY-MM-DD.
@@ -274,4 +284,9 @@ def register(mcp: FastMCP) -> None:
             vintage_max=vintage_max,
             lang_max_pct=lang_max_pct,
             order=order,
+            exclude_periods=exclude_periods,
+            rested_periods=rested_periods,
+            cap_3_4_pct=cap_3_4_pct,
+            cap_3_5_pct=cap_3_5_pct,
+            min_fresh_pct=min_fresh_pct,
         )

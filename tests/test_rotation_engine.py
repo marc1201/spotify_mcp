@@ -130,13 +130,17 @@ def simulate(days: int, new_songs: bool = True, inactive: tuple[str, ...] = (), 
             if at["artist"] != rule["artist"] or sel.pinned.get(rule["position"]) != at["id"]:
                 fails["pin"] += 1
         gaps = [engine.gap_of(s, today) for s in chosen]
-        if any(g <= 2 for g in gaps):
+        x = cfg.get("exclude_periods", engine.EXCLUDE_PERIODS)
+        if any(g <= x for g in gaps):
             fails["R1"] += 1
-        if sum(g in (3, 4) for g in gaps) > cfg["cap_3_4"]:
+        if sum(x < g <= x + 2 for g in gaps) > cfg["cap_3_4"]:
             fails["R2"] += 1
-        if sum(g in (3, 4, 5) for g in gaps) > cfg["cap_3_5"]:
+        if sum(x < g <= x + 3 for g in gaps) > cfg["cap_3_5"]:
             fails["R3"] += 1
-        if sum(g >= 8 for g in gaps) < cfg["min_fresh"]:
+        if (
+            sum(g >= cfg.get("rested_periods", engine.RESTED_PERIODS) for g in gaps)
+            < cfg["min_fresh"]
+        ):
             fails["R4"] += 1
         if len(chosen) != cfg["size"]:
             fails["short"] += 1
@@ -168,6 +172,30 @@ def test_year_of_daily_runs_holds_every_rule():
 def test_year_with_vocal_filter_tracks_inactive():
     fails, _relax, _spread = simulate(439, inactive=("FKA twigs", "Sabrina Claudio"))
     assert fails == {}
+
+
+def test_rest_window_and_rested_threshold_move_every_band():
+    # exclude 3, rested 9: X 1-3, A 4-5, B 6, C6 7, C7 8, F 9+
+    assert [engine.bucket_of(g, 3, 9) for g in range(1, 11)] == [
+        *["X"] * 3,
+        *["A"] * 2,
+        "B",
+        "C6",
+        "C7",
+        "F",
+        "F",
+    ]
+    # rested at exclude + 5, the closest the config allows: no C6 left
+    assert [engine.bucket_of(g, 2, 7) for g in range(1, 9)] == [
+        *["X", "X", "A", "A", "B"],
+        *["C7", "F", "F"],
+    ]
+    # The rules hold with the bands moved. A three-day window can leave a list short with this
+    # 143-track pool (R1 to R3 are never relaxed); a short list is logged, not a failure.
+    for exclude, rested in ((3, 8), (1, 6)):
+        cfg = {**CFG, "exclude_periods": exclude, "rested_periods": rested}
+        fails, _relax, _spread = simulate(200, cfg=cfg)
+        assert not {"R1", "R2", "R3", "artist"} & set(fails), (exclude, rested, fails)
 
 
 def test_no_new_songs_only_borrows_movements():

@@ -259,6 +259,8 @@ def test_norm_key_and_engine_config():
         "movements": 4,
         "per_movement": 6,
         "period_days": 1,
+        "exclude_periods": 2,
+        "rested_periods": 8,
         "cap_3_4": 4,
         "cap_3_5": 12,
         "min_fresh": 5,
@@ -861,6 +863,36 @@ def test_pool_replace_swaps_the_recording_and_keeps_the_history(svc):
     listed["items"] = [t for t in listed["items"] if t["uri"] != "spotify:track:t970"]
     real = run(service.generate("candlelight"))
     assert [q["uri"] for q in real["quarantined"]["tracks"]] == ["spotify:track:t970"]
+
+
+def test_gap_rules_are_configurable(svc):
+    service, _, clock = svc
+    for bad, match in (
+        ({"cap_3_4_pct": 101}, "cap_3_4_pct must be 0-100"),
+        ({"min_fresh_pct": -1}, "min_fresh_pct must be 0-100"),
+        ({"exclude_periods": 0}, "exclude_periods must be 1-52"),
+        ({"rested_periods": 6}, r"at least exclude_periods \+ 5 \(7\)"),
+        ({"exclude_periods": 4}, r"at least exclude_periods \+ 5 \(9\)"),
+    ):
+        with pytest.raises(ToolError, match=match):
+            run(service.config("candlelight", **bad))
+    cfg = run(
+        service.config(
+            "candlelight", exclude_periods=3, rested_periods=9, cap_3_4_pct=10, min_fresh_pct=25
+        )
+    )["config"]
+    assert [cfg[k] for k in ("exclude_periods", "rested_periods", "cap_3_4_pct")] == [3, 9, 10]
+    days = [run(service.generate("candlelight"))]
+    rep = days[0]["rule_report"]
+    assert (rep["exclude_periods"], rep["rested_periods"]) == (3, 9)
+    assert rep["R2_gap_3_4"]["max"] == 2 and rep["R4_rested"]["min"] == 6  # 10% and 25% of 24
+    clock.advance()
+    days.append(run(service.generate("candlelight")))
+    # R1 spans three periods: a song from day 2 may not be pinned on day 5 (gap 3)
+    day_5 = (clock.day + dt.timedelta(days=3)).isoformat()
+    pin = [{"position": 1, "uri": days[1]["tracks"][0]["uri"]}]
+    with pytest.raises(ToolError, match="no repeat within 3 periods"):
+        run(service.generate("candlelight", day_5, dry_run=True, pin=pin))
 
 
 def test_retention_counts_days_and_keeps_newest(svc):
