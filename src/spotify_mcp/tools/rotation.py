@@ -226,6 +226,7 @@ def register(mcp: FastMCP) -> None:
         cap_3_4_pct: int | None = None,
         cap_3_5_pct: int | None = None,
         min_fresh_pct: int | None = None,
+        retention_lists: int | None = None,
     ) -> dict:
         """Read the rotation's config, or change the given fields (the rest stay).
         Shape: track_count (max 100), movements and per_movement (movements x per_movement =
@@ -236,8 +237,10 @@ def register(mcp: FastMCP) -> None:
         20) and cap_3_5_pct (R3, default 50), at most that share of the list from the first two
         and the first three periods after that (gaps 3-4 and 3-5 by default); min_fresh_pct (R4,
         default 20), at least that share rested: not played for rested_periods (default 8, at
-        least exclude_periods + 5) or never. name_template takes date tokens: {date}
-        (2026-10-18), {dd} {mm} {yy} {yyyy}, or {date:<strftime>}.
+        least exclude_periods + 5) or never. Retention: retention_days unfollows dated lists
+        older than that many days; retention_lists=N instead keeps the lists of the newest N
+        runs (0 goes back to days). The newest list always stays. name_template takes date
+        tokens: {date} (2026-10-18), {dd} {mm} {yy} {yyyy}, or {date:<strftime>}.
         position_rules pins slots to
         an artist already in the pool, e.g. [{"position": "first", "artist": "Sade",
         "movements": [1, 2]}]; position is 1-based or 'first'/'last', movements (optional) are
@@ -289,4 +292,5 @@ def register(mcp: FastMCP) -> None:
             cap_3_4_pct=cap_3_4_pct,
             cap_3_5_pct=cap_3_5_pct,
             min_fresh_pct=min_fresh_pct,
+            retention_lists=retention_lists,
         )

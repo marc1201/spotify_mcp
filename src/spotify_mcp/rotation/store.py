@@ -525,6 +525,16 @@ class Store:
         ).fetchall()
         return [self._run_row(r) for r in rows]
 
+    def runs_beyond_count(self, rotation_id: str, keep: int) -> list[Row]:
+        """Runs older than the newest `keep` (at least 1) whose playlist is still on Spotify."""
+        rows = self._db.execute(
+            "SELECT * FROM daily_runs WHERE rotation_id=? AND playlist_removed_at IS NULL "
+            "AND run_date<(SELECT MIN(run_date) FROM (SELECT run_date FROM daily_runs "
+            "WHERE rotation_id=? ORDER BY run_date DESC LIMIT ?)) ORDER BY run_date",
+            (rotation_id, rotation_id, max(1, keep)),
+        ).fetchall()
+        return [self._run_row(r) for r in rows]
+
     def is_run_playlist(self, playlist_id: str) -> bool:
         """Whether a playlist is (or was) the dated list of any rotation's run."""
         r = self._db.execute(

@@ -25,7 +25,8 @@ BASE: dict[str, Any] = {
     "lookahead_margin": 1,  # rested tracks kept in reserve for tomorrow beyond min_fresh
     "pool_floor": 144,  # 6 x track_count; below this new_song_due fires every day
     "mode": "dated",  # a new dated playlist each day ("rolling" is reserved for v2)
-    "retention_days": 7,  # keep the newest N daily playlists on Spotify
+    "retention_days": 7,  # unfollow dated playlists older than this many days (newest always kept)
+    "retention_lists": None,  # instead: keep the dated playlists of the newest N runs
     "timezone": "Europe/Lisbon",
     "market": "PT",
     "library_index_ttl_hours": 12,
@@ -117,4 +118,5 @@ EDITABLE: tuple[str, ...] = (
     "cap_3_4_pct",
     "cap_3_5_pct",
     "min_fresh_pct",
+    "retention_lists",
 )

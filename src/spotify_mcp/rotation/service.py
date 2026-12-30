@@ -48,6 +48,7 @@ TRACK_COUNT_MAX = 100  # one add-items call
 PERIOD_DAYS_MAX = 31
 GAP_PERIODS_MAX = 52  # exclude_periods and rested_periods
 RETENTION_DAYS_MAX = 366
+RETENTION_LISTS_MAX = 60
 NEW_SONG_EVERY_DAYS_MAX = 366
 POOL_FLOOR_MAX = 5000
 NEW_SONGS_MAX = 10
@@ -672,10 +673,15 @@ class RotationService:
         }
 
     async def _apply_retention(self, rotation: str, cfg: Json, today: dt.date) -> Json:
-        """Unfollow daily playlists older than retention_days (the newest run is always kept)."""
-        keep_from = (today - dt.timedelta(days=max(1, cfg["retention_days"]) - 1)).isoformat()
+        """Unfollow the dated playlists beyond retention: all but the newest retention_lists runs
+        when that is set, else those older than retention_days (the newest run is always kept)."""
+        if cfg["retention_lists"]:
+            beyond = self._store.runs_beyond_count(rotation, cfg["retention_lists"])
+        else:
+            keep_from = (today - dt.timedelta(days=max(1, cfg["retention_days"]) - 1)).isoformat()
+            beyond = self._store.runs_beyond_retention(rotation, keep_from)
         removed, errors = [], []
-        for run in self._store.runs_beyond_retention(rotation, keep_from):
+        for run in beyond:
             err = await self._unfollow_quietly(run["playlist_id"], f"retention {run['run_date']}")
             if err and "404" not in err:  # already gone counts as removed
                 errors.append({"date": run["run_date"], "error": err})
@@ -1695,6 +1701,14 @@ class RotationService:
                 v = changes.get(key)
                 if v is not None and (not is_int(v) or not 1 <= v <= GAP_PERIODS_MAX):
                     raise ToolError(f"{key} must be 1-{GAP_PERIODS_MAX}")
+            if "retention_lists" in changes:
+                rl = changes["retention_lists"]
+                if not is_int(rl) or not 0 <= rl <= RETENTION_LISTS_MAX:
+                    raise ToolError(
+                        f"retention_lists must be 1-{RETENTION_LISTS_MAX}, "
+                        "or 0 to go back to retention_days"
+                    )
+                changes["retention_lists"] = rl or None
             if "taste_brief" in changes:
                 changes["taste_brief"] = self._text(
                     changes["taste_brief"], "taste_brief", TASTE_BRIEF_MAX
@@ -1722,12 +1736,17 @@ class RotationService:
                 changes["weekend_skip_movements"] = merged["weekend_skip_movements"] = (
                     self._validate_weekend(merged)
                 )
-            if "period_days" in changes and "retention_days" not in changes:
-                if merged["retention_days"] < 2 * merged["period_days"]:
-                    raise ToolError(
-                        f"retention_days {merged['retention_days']} would unfollow the previous period's "
-                        f"playlist at once; set it to at least {2 * merged['period_days']} in the same call"
-                    )
+            if (
+                {"period_days", "retention_lists"} & set(changes)
+                and "retention_days" not in changes
+                and not merged["retention_lists"]
+                and merged["retention_days"] < 2 * merged["period_days"]
+            ):
+                raise ToolError(
+                    f"retention_days {merged['retention_days']} would unfollow the previous period's "
+                    f"playlist at once; set it to at least {2 * merged['period_days']} in the same "
+                    "call, or use retention_lists"
+                )
             if {"exclude_periods", "rested_periods"} & set(changes) and (
                 merged["rested_periods"] < merged["exclude_periods"] + 5
             ):

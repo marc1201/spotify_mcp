@@ -895,6 +895,27 @@ def test_gap_rules_are_configurable(svc):
         run(service.generate("candlelight", day_5, dry_run=True, pin=pin))
 
 
+def test_retention_by_count_keeps_the_newest_lists(svc):
+    service, client, clock = svc
+    with pytest.raises(ToolError, match="retention_lists must be 1-60"):
+        run(service.config("candlelight", retention_lists=61))
+    days = [run(service.generate("candlelight"))]
+    for _ in range(3):
+        clock.advance()
+        days.append(run(service.generate("candlelight")))
+    run(service.config("candlelight", retention_lists=2))
+    clock.advance()
+    days.append(run(service.generate("candlelight")))
+    # The newest two lists stay, though retention_days (7) would keep all five.
+    assert client.daily() == sorted(d["playlist_id"] for d in days[-2:])
+    assert [c[1] for c in client.names("unfollow_playlist")] == [d["playlist_id"] for d in days[:3]]
+    run(service.config("candlelight", period_days=7))  # no days check while counting lists
+    with pytest.raises(ToolError, match="would unfollow the previous period"):
+        run(service.config("candlelight", retention_lists=0))
+    cleared = run(service.config("candlelight", retention_lists=0, retention_days=14))["config"]
+    assert cleared["retention_lists"] is None
+
+
 def test_retention_counts_days_and_keeps_newest(svc):
     service, client, clock = svc
     run(service.config("candlelight", retention_days=2))
